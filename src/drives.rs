@@ -39,6 +39,13 @@ impl Block {
             || matches!(&self.encryption, Encryption::Unlocked(cleartext)
                 if cleartext.devices.iter().any(|name| name == dev))
     }
+
+    fn filesystem_path(&self) -> String {
+        match &self.encryption {
+            Encryption::Unlocked(cleartext) => cleartext.object_path.clone(),
+            Encryption::Unencrypted | Encryption::Locked => self.object_path.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -226,13 +233,9 @@ fn merge_mounts(mut drives: Vec<Drive>, mounts: Vec<mountpoints::MountPoint>) ->
 
 pub async fn mount(block: &Block) -> udisks2::Result<()> {
     let client = shared_client().await?;
-    let filesystem_path = match &block.encryption {
-        Encryption::Unlocked(cleartext) => cleartext.object_path.clone(),
-        Encryption::Unencrypted | Encryption::Locked => block.object_path.clone(),
-    };
 
     client
-        .object(filesystem_path)?
+        .object(block.filesystem_path())?
         .filesystem()
         .await?
         .mount(HashMap::new())
@@ -290,6 +293,19 @@ pub async fn unmount(block: &Block) -> udisks2::Result<()> {
         .await?;
 
     Ok(())
+}
+
+pub async fn mount_points(block: &Block) -> udisks2::Result<Vec<String>> {
+    let client = shared_client().await?;
+
+    let mount_points = client
+        .object(block.filesystem_path())?
+        .filesystem()
+        .await?
+        .mount_points()
+        .await?;
+
+    Ok(mount_points.iter().map(|path| device_name(path)).collect())
 }
 
 pub async fn eject(block: &Block) -> udisks2::Result<()> {

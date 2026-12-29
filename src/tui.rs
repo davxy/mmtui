@@ -1,4 +1,4 @@
-use crate::drives;
+use crate::{busy, drives};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Alignment, Constraint, Flex, Layout},
@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Row, Table, TableState, Widget, Wrap},
     Frame,
 };
-use std::future::Future;
+use std::{fmt::Display, future::Future};
 use tokio::task::JoinHandle;
 
 pub enum InputResult {
@@ -24,7 +24,7 @@ pub struct Tui {
     pub last_status: String,
     scan_error: Option<String>,
     passphrase_prompt: Option<PassphrasePrompt>,
-    operation: Option<JoinHandle<udisks2::Result<()>>>,
+    operation: Option<JoinHandle<Result<(), String>>>,
 }
 
 struct PassphrasePrompt {
@@ -55,20 +55,22 @@ impl Tui {
         }
     }
 
-    fn set_status(&mut self, res: udisks2::Result<()>) {
+    fn set_status(&mut self, res: Result<(), impl Display>) {
         self.last_status = match res {
             Ok(()) => String::from("Ok"),
             Err(e) => format!("Error: {e}"),
         }
     }
 
-    fn start(
+    fn start<E: Display>(
         &mut self,
         progress: &str,
-        operation: impl Future<Output = udisks2::Result<()>> + Send + 'static,
+        operation: impl Future<Output = Result<(), E>> + Send + 'static,
     ) {
         progress.clone_into(&mut self.last_status);
-        self.operation = Some(tokio::spawn(operation));
+        self.operation = Some(tokio::spawn(async move {
+            operation.await.map_err(|error| error.to_string())
+        }));
     }
 
     pub async fn finish_operation(&mut self) {
@@ -139,7 +141,7 @@ impl Tui {
             }
             KeyCode::Char('u') => {
                 if let Some(b) = self.selected.clone() {
-                    self.start("Unmounting...", async move { drives::unmount(&b).await });
+                    self.start("Unmounting...", async move { unmount(&b).await });
                 }
                 InputResult::None
             }
@@ -282,6 +284,18 @@ impl Tui {
         if let Some(prompt) = &self.passphrase_prompt {
             draw_passphrase_prompt(frame, prompt);
         }
+    }
+}
+
+async fn unmount(block: &drives::Block) -> Result<(), String> {
+    match drives::unmount(block).await {
+        Err(udisks2::Error::DeviceBusy) => {
+            let mounts = drives::mount_points(block)
+                .await
+                .map_err(|error| error.to_string())?;
+            Err(busy::message(&block.dev, &busy::processes_using(&mounts)))
+        }
+        result => result.map_err(|error| error.to_string()),
     }
 }
 
@@ -834,7 +848,7 @@ mod tests {
         let mut tui = Tui::default();
         let fake_device = "/org/freedesktop/UDisks2/block_devices/mmtui_test";
         show(&mut tui, vec![block(fake_device, "/dev/mmtui_test", None)]);
-        let (_end_operation, operation_ended) = oneshot::channel();
+        let (_end_operation, operation_ended) = oneshot::channel::<udisks2::Result<()>>();
         tui.start("Unmounting...", async { operation_ended.await.unwrap() });
 
         for key in ['m', 'u', 'e'] {
