@@ -360,7 +360,7 @@ mod tests {
     }
 
     // A locked row must not take the mount of a cleartext device: the row of
-    // a locked partition always shows "not mounted".
+    // a locked partition never shows a mount.
     #[test]
     fn locked_row_matches_only_its_own_device() {
         let block = luks_block(Encryption::Locked);

@@ -251,14 +251,9 @@ impl Tui {
 
         let descr = match &self.selected {
             Some(s) => {
-                let mnt_point = match &s.mount {
-                    None => "",
-                    Some(m) => m,
-                };
-                let mounted = if s.mounted {
-                    format!("mounted to {mnt_point:?}")
-                } else {
-                    format!("not mounted {mnt_point:?}")
+                let mounted = match &s.mount {
+                    Some(mnt_point) if s.mounted => format!(" mounted to {mnt_point:?}"),
+                    _ => String::new(),
                 };
                 let model = match self.drive_model(s) {
                     Some(model) => format!(" model: {model:?}"),
@@ -266,7 +261,7 @@ impl Tui {
                 };
 
                 format!(
-                    "dev: {:?}{model} label: {:?} type: {:?} size {} {mounted}",
+                    "dev: {:?}{model} label: {:?} type: {:?} size {}{mounted}",
                     s.dev, s.label, s.fstype, s.size
                 )
             }
@@ -661,6 +656,28 @@ mod tests {
         let mut tui = Tui::default();
         show(&mut tui, vec![fstab_block("UUID=1234", "/home")]);
         assert!(!draw(&mut tui).contains("model"));
+    }
+
+    // A device that is not mounted has no mount to describe, so a text for this state is only noise.
+    // The path of an fstab line is already in the table. A real mount must still show.
+    #[test]
+    fn info_line_has_mount_text_only_for_mounted_device() {
+        let not_mounted_fstab_line = drives::Block {
+            mounted: false,
+            ..fstab_block("UUID=1234", "/mnt/backup")
+        };
+        for row in [udisks_block("/dev/sdc1", None), not_mounted_fstab_line] {
+            let mut tui = Tui::default();
+            show(&mut tui, vec![row]);
+            let screen = draw(&mut tui);
+            assert!(!screen.contains("mounted"), "{screen}");
+            assert!(screen.matches("/mnt/backup").count() <= 1, "{screen}");
+        }
+
+        let mut tui = Tui::default();
+        show(&mut tui, vec![udisks_block("/dev/sda1", Some("/mnt/data"))]);
+        let screen = draw(&mut tui);
+        assert!(screen.contains(r#"mounted to "/mnt/data""#), "{screen}");
     }
 
     // udisks can stop or fail. The user must see why the list is empty or old.
