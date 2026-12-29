@@ -3,7 +3,10 @@ use crate::{
     mountpoints,
     space::{Space, SpaceReader},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use tokio::sync::OnceCell;
 use udisks2::zbus::{
     fdo::ManagedObjects,
@@ -11,8 +14,9 @@ use udisks2::zbus::{
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum Encryption {
+    #[default]
     Unencrypted,
     Locked,
     Unlocked(Cleartext),
@@ -24,6 +28,14 @@ pub struct Cleartext {
     pub devices: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Filesystem {
+    #[default]
+    Missing,
+    NotMounted,
+    Mounted,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Usage {
     pub used: String,
@@ -31,7 +43,7 @@ pub struct Usage {
     pub percent: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Block {
     pub object_path: String,
     pub drive_path: String,
@@ -43,9 +55,25 @@ pub struct Block {
     pub size: String,
     pub usage: Option<Usage>,
     pub encryption: Encryption,
+    pub filesystem: Filesystem,
+    pub is_partitioned: bool,
+    pub partition_table: Option<String>,
+    pub holds_root: bool,
 }
 
 impl Block {
+    pub fn is_partition_of(&self, disk: &Block) -> bool {
+        self.partition_table.as_ref() == Some(&disk.object_path)
+    }
+
+    pub fn can_mount(&self) -> bool {
+        matches!(self.encryption, Encryption::Locked) || self.filesystem == Filesystem::NotMounted
+    }
+
+    pub fn can_unmount(&self) -> bool {
+        matches!(self.encryption, Encryption::Unlocked(_)) || self.filesystem == Filesystem::Mounted
+    }
+
     fn has_device(&self, dev: &str) -> bool {
         self.dev == dev
             || matches!(&self.encryption, Encryption::Unlocked(cleartext)
@@ -85,6 +113,9 @@ const DRIVE: &str = "org.freedesktop.UDisks2.Drive";
 const BLOCK: &str = "org.freedesktop.UDisks2.Block";
 const ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
 const LOOP: &str = "org.freedesktop.UDisks2.Loop";
+const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
+const PARTITION: &str = "org.freedesktop.UDisks2.Partition";
+const PARTITION_TABLE: &str = "org.freedesktop.UDisks2.PartitionTable";
 
 type Interfaces = HashMap<OwnedInterfaceName, HashMap<String, OwnedValue>>;
 
@@ -121,6 +152,21 @@ fn encryption_of(objects: &ManagedObjects, interfaces: &Interfaces) -> Option<En
     }))
 }
 
+fn filesystem_of(objects: &ManagedObjects, interfaces: &Interfaces) -> Filesystem {
+    let cleartext = property::<OwnedObjectPath>(interfaces, ENCRYPTED, "CleartextDevice")
+        .and_then(|path| objects.get(&path));
+    match mount_points_of(cleartext.unwrap_or(interfaces)) {
+        None => Filesystem::Missing,
+        Some(mount_points) if mount_points.is_empty() => Filesystem::NotMounted,
+        Some(_) => Filesystem::Mounted,
+    }
+}
+
+fn mount_points_of(interfaces: &Interfaces) -> Option<Vec<String>> {
+    let mount_points: Vec<Vec<u8>> = property(interfaces, FILESYSTEM, "MountPoints")?;
+    Some(mount_points.iter().map(|path| device_name(path)).collect())
+}
+
 fn drive_from(path: &OwnedObjectPath, interfaces: &Interfaces) -> Option<Drive> {
     Some(Drive {
         object_path: path.to_string(),
@@ -148,6 +194,11 @@ fn block_from(
     if is_free_loop(interfaces) {
         return None;
     }
+    let encryption = encryption_of(objects, interfaces)?;
+    let filesystem = filesystem_of(objects, interfaces);
+    // The ISO image of an installer has a filesystem and a partition table on the same device.
+    let is_partitioned =
+        interfaces.contains_key(PARTITION_TABLE) && filesystem == Filesystem::Missing;
     Some(Block {
         object_path: path.to_string(),
         drive_path: property::<OwnedObjectPath>(interfaces, BLOCK, "Drive")?.to_string(),
@@ -160,8 +211,34 @@ fn block_from(
             .map(size_text)
             .unwrap_or_default(),
         usage: None,
-        encryption: encryption_of(objects, interfaces)?,
+        encryption,
+        filesystem,
+        is_partitioned,
+        partition_table: property::<OwnedObjectPath>(interfaces, PARTITION, "Table")
+            .map(|table| table.to_string()),
+        holds_root: false,
     })
+}
+
+fn devices_below_root(objects: &ManagedObjects, sysfs: &Path) -> HashSet<String> {
+    objects
+        .values()
+        .filter(|interfaces| {
+            mount_points_of(interfaces).is_some_and(|paths| paths.iter().any(|path| path == "/"))
+        })
+        .filter_map(|interfaces| property::<Vec<u8>>(interfaces, BLOCK, "Device"))
+        .flat_map(|dev| with_devices_below(&device_name(&dev), sysfs))
+        .collect()
+}
+
+fn with_devices_below(dev: &str, sysfs: &Path) -> Vec<String> {
+    let slaves = sysfs.join(dev.trim_start_matches("/dev/")).join("slaves");
+    let mut devices = vec![dev.to_owned()];
+    for slave in std::fs::read_dir(slaves).into_iter().flatten().flatten() {
+        let slave_dev = format!("/dev/{}", slave.file_name().to_string_lossy());
+        devices.extend(with_devices_below(&slave_dev, sysfs));
+    }
+    devices
 }
 
 fn drives_from_objects(objects: &ManagedObjects, size_text: impl Fn(u64) -> String) -> Vec<Drive> {
@@ -198,9 +275,12 @@ pub async fn collect_drives_from_udisk() -> udisks2::Result<Vec<Drive>> {
         .get_managed_objects()
         .await
         .unwrap_or_default();
-    Ok(drives_from_objects(&objects, |size| {
-        size_for_display(client, size)
-    }))
+    let mut drives = drives_from_objects(&objects, |size| size_for_display(client, size));
+    let root_devices = devices_below_root(&objects, Path::new("/sys/class/block"));
+    for block in drives.iter_mut().flat_map(|drive| &mut drive.blocks) {
+        block.holds_root = root_devices.contains(&block.dev);
+    }
+    Ok(drives)
 }
 
 fn size_for_display(client: &udisks2::Client, size: u64) -> String {
@@ -249,7 +329,7 @@ fn merge_mounts(mut drives: Vec<Drive>, mounts: Vec<mountpoints::MountPoint>) ->
                 mounted: i.mounted,
                 size: String::new(),
                 usage: None,
-                encryption: Encryption::Unencrypted,
+                ..Block::default()
             });
         }
     }
@@ -356,6 +436,18 @@ pub async fn unmount(block: &Block) -> udisks2::Result<()> {
     Ok(())
 }
 
+pub async fn unmount_everywhere(block: &Block) -> udisks2::Result<()> {
+    let client = shared_client().await?;
+
+    // One udisks call removes only one mount point.
+    if let Ok(filesystem) = client.object(block.filesystem_path())?.filesystem().await {
+        for _ in filesystem.mount_points().await?.iter().skip(1) {
+            filesystem.unmount(HashMap::new()).await?;
+        }
+    }
+    unmount(block).await
+}
+
 pub async fn mount_points(block: &Block) -> udisks2::Result<Vec<String>> {
     let client = shared_client().await?;
 
@@ -399,6 +491,7 @@ mod tests {
             size: String::new(),
             usage: None,
             encryption,
+            ..Block::default()
         }
     }
 
@@ -551,6 +644,7 @@ mod tests {
     }
 
     const DISK: &str = "/org/freedesktop/UDisks2/drives/disk";
+    const DISK_BLOCK: &str = "/org/freedesktop/UDisks2/block_devices/sdc";
     const PARTITION: &str = "/org/freedesktop/UDisks2/block_devices/sdc2";
     const CLEARTEXT: &str = "/org/freedesktop/UDisks2/block_devices/dm_2d0";
     const LOOP0: &str = "/org/freedesktop/UDisks2/block_devices/loop0";
@@ -626,12 +720,41 @@ mod tests {
         object
     }
 
-    fn scan(objects: Vec<(&str, Interfaces)>) -> Vec<Drive> {
-        let objects = objects
+    fn with_filesystem(mut object: Interfaces, mount_points: &[&str]) -> Interfaces {
+        let mount_points: Vec<Vec<u8>> = mount_points
+            .iter()
+            .map(|path| format!("{path}\0").into_bytes())
+            .collect();
+        object.extend(interfaces(
+            FILESYSTEM,
+            [("MountPoints", value(mount_points))],
+        ));
+        object
+    }
+
+    fn partition_object(dev: &str) -> Interfaces {
+        let mut object = block_object(dev, DISK);
+        object.extend(interfaces(
+            super::PARTITION,
+            [("Table", path_value(DISK_BLOCK))],
+        ));
+        object
+    }
+
+    fn partitioned(mut object: Interfaces) -> Interfaces {
+        object.extend(interfaces(PARTITION_TABLE, [("Type", value("gpt"))]));
+        object
+    }
+
+    fn managed(objects: Vec<(&str, Interfaces)>) -> ManagedObjects {
+        objects
             .into_iter()
             .map(|(path, interfaces)| (OwnedObjectPath::try_from(path).unwrap(), interfaces))
-            .collect();
-        drives_from_objects(&objects, |size| format!("{size} B"))
+            .collect()
+    }
+
+    fn scan(objects: Vec<(&str, Interfaces)>) -> Vec<Drive> {
+        drives_from_objects(&managed(objects), |size| format!("{size} B"))
     }
 
     // The scan builds all rows from one GetManagedObjects reply. Each column must come
@@ -720,5 +843,105 @@ mod tests {
             .map(|block| block.dev.as_str())
             .collect();
         assert_eq!(rows, ["/dev/loop1"]);
+    }
+
+    // `m` and `u` on a disk go to its partitions, and only udisks knows which ones it can mount.
+    // A swap, LVM or extended partition has no filesystem, and an attempt to mount it is a false error.
+    // The filesystem of an open LUKS partition is on its cleartext device.
+    #[test]
+    fn scan_tells_which_partitions_can_be_mounted_or_unmounted() {
+        let luks = |cleartext| encrypted(partition_object("/dev/sdc2"), cleartext);
+        let cases = [
+            ("swap", partition_object("/dev/sdc2"), None, (false, false)),
+            (
+                "filesystem that is not mounted",
+                with_filesystem(partition_object("/dev/sdc2"), &[]),
+                None,
+                (true, false),
+            ),
+            (
+                "mounted filesystem",
+                with_filesystem(partition_object("/dev/sdc2"), &["/mnt/data"]),
+                None,
+                (false, true),
+            ),
+            ("locked", luks("/"), None, (true, false)),
+            (
+                "open, not mounted",
+                luks(CLEARTEXT),
+                Some(with_filesystem(cleartext_object(PARTITION), &[])),
+                (true, true),
+            ),
+            (
+                "open and mounted",
+                luks(CLEARTEXT),
+                Some(with_filesystem(cleartext_object(PARTITION), &["/mnt/data"])),
+                (false, true),
+            ),
+            (
+                "open, with LVM",
+                luks(CLEARTEXT),
+                Some(cleartext_object(PARTITION)),
+                (false, true),
+            ),
+        ];
+        for (name, partition, cleartext, expected) in cases {
+            let mut objects = vec![(PARTITION, partition)];
+            objects.extend(cleartext.map(|object| (CLEARTEXT, object)));
+            let drives = scan(objects);
+            let block = block_of(&drives, "/dev/sdc2");
+            assert_eq!((block.can_mount(), block.can_unmount()), expected, "{name}");
+        }
+    }
+
+    // The names do not tell which disk a partition belongs to: /dev/nvme0n1p1 is on /dev/nvme0n1,
+    // but /dev/loop10 is not on /dev/loop1. Only the udisks table path is reliable.
+    #[test]
+    fn scan_joins_partition_to_its_disk() {
+        let drives = scan(vec![
+            (DISK_BLOCK, partitioned(block_object("/dev/sdc", DISK))),
+            (PARTITION, partition_object("/dev/sdc2")),
+            (LOOP0, block_object("/dev/sdcc", DISK)),
+        ]);
+        let disk = block_of(&drives, "/dev/sdc");
+        assert!(disk.is_partitioned);
+        assert!(block_of(&drives, "/dev/sdc2").is_partition_of(disk));
+        assert!(!block_of(&drives, "/dev/sdc2").is_partitioned);
+        assert!(!block_of(&drives, "/dev/sdcc").is_partition_of(disk));
+        assert!(!disk.is_partition_of(disk));
+    }
+
+    // The ISO image of a Linux installer has a filesystem on the disk and also a partition table.
+    // `m` on such a stick mounts the disk itself, and it must not go to the partitions.
+    #[test]
+    fn disk_with_its_own_filesystem_is_not_partitioned() {
+        let iso = with_filesystem(partitioned(block_object("/dev/sdc", DISK)), &[]);
+        let drives = scan(vec![(DISK_BLOCK, iso)]);
+        assert!(!drives[0].blocks[0].is_partitioned);
+    }
+
+    // `u` on the system disk must stop before it unmounts /boot. The root filesystem is often on
+    // LVM in LUKS, where no partition has the mount point /, so the kernel must tell the partition.
+    #[test]
+    fn root_is_found_through_lvm_and_luks() {
+        let sysfs = std::env::temp_dir().join(format!("mmtui-{}-sysfs", std::process::id()));
+        for slave in ["dm-1/slaves/dm-0", "dm-0/slaves/sdc2", "sdc2", "dm-2"] {
+            std::fs::create_dir_all(sysfs.join(slave)).unwrap();
+        }
+        let objects = managed(vec![
+            (PARTITION, partition_object("/dev/sdc2")),
+            (
+                "/lvm/root",
+                with_filesystem(block_object("/dev/dm-1", "/"), &["/home", "/"]),
+            ),
+            (
+                "/lvm/data",
+                with_filesystem(block_object("/dev/dm-2", "/"), &["/data"]),
+            ),
+        ]);
+        let devices = devices_below_root(&objects, &sysfs);
+        std::fs::remove_dir_all(sysfs).unwrap();
+        let expected = ["/dev/dm-1", "/dev/dm-0", "/dev/sdc2"];
+        assert_eq!(devices, expected.map(str::to_owned).into());
     }
 }

@@ -30,6 +30,25 @@ pub struct Tui {
 struct PassphrasePrompt {
     block: drives::Block,
     passphrase: String,
+    other_mounts: Vec<Mount>,
+}
+
+struct Mount {
+    block: drives::Block,
+    passphrase: Option<String>,
+}
+
+impl Mount {
+    fn needs_passphrase(&self) -> bool {
+        self.passphrase.is_none() && matches!(self.block.encryption, drives::Encryption::Locked)
+    }
+
+    async fn run(self) -> udisks2::Result<()> {
+        match self.passphrase {
+            Some(passphrase) => drives::unlock_and_mount(&self.block, &passphrase).await,
+            None => drives::mount(&self.block).await,
+        }
+    }
 }
 
 const HELP: [(&str, &str); 7] = [
@@ -74,6 +93,101 @@ impl Tui {
         }));
     }
 
+    fn start_in_order(
+        &mut self,
+        progress: &str,
+        operations: Vec<(
+            drives::Block,
+            impl Future<Output = udisks2::Result<()>> + Send + 'static,
+        )>,
+    ) {
+        let selected = self.selected.as_ref();
+        let selected_dev = selected.map(|block| block.dev.clone()).unwrap_or_default();
+        self.start(progress, async move {
+            run_in_order(&selected_dev, operations).await
+        });
+    }
+
+    fn targets(
+        &self,
+        selected: &drives::Block,
+        can_change: fn(&drives::Block) -> bool,
+    ) -> Vec<drives::Block> {
+        if !selected.is_partitioned {
+            return vec![selected.clone()];
+        }
+        self.partitions(selected)
+            .filter(|block| can_change(block))
+            .cloned()
+            .collect()
+    }
+
+    fn partitions<'a>(
+        &'a self,
+        disk: &'a drives::Block,
+    ) -> impl Iterator<Item = &'a drives::Block> {
+        self.drv
+            .iter()
+            .flat_map(|drive| &drive.blocks)
+            .filter(|block| block.is_partition_of(disk))
+    }
+
+    fn mount_selected(&mut self, selected: &drives::Block) {
+        let targets = self.targets(selected, drives::Block::can_mount);
+        if targets.is_empty() {
+            self.last_status = format!("Error: nothing to mount on {}", selected.dev);
+            return;
+        }
+        let mounts = targets.into_iter().map(|block| Mount {
+            block,
+            passphrase: None,
+        });
+        self.mount(mounts.collect());
+    }
+
+    fn mount(&mut self, mut mounts: Vec<Mount>) {
+        if let Some(index) = mounts.iter().position(Mount::needs_passphrase) {
+            self.passphrase_prompt = Some(PassphrasePrompt {
+                block: mounts.remove(index).block,
+                passphrase: String::new(),
+                other_mounts: mounts,
+            });
+            return;
+        }
+        let progress = if mounts.iter().any(|mount| mount.passphrase.is_some()) {
+            "Unlocking..."
+        } else {
+            "Mounting..."
+        };
+        let operations = mounts
+            .into_iter()
+            .map(|mount| (mount.block.clone(), mount.run()));
+        self.start_in_order(progress, operations.collect());
+    }
+
+    fn unmount_selected(&mut self, selected: &drives::Block) {
+        let is_disk = selected.is_partitioned;
+        if is_disk && self.partitions(selected).any(|block| block.holds_root) {
+            self.last_status = format!("Error: {} has the root filesystem", selected.dev);
+            return;
+        }
+        let targets = self.targets(selected, drives::Block::can_unmount);
+        if targets.is_empty() {
+            self.last_status = format!("Error: nothing to unmount on {}", selected.dev);
+            return;
+        }
+        let operations = targets.into_iter().map(|block| {
+            (block.clone(), async move {
+                if is_disk {
+                    drives::unmount_everywhere(&block).await
+                } else {
+                    drives::unmount(&block).await
+                }
+            })
+        });
+        self.start_in_order("Unmounting...", operations.collect());
+    }
+
     pub async fn finish_operation(&mut self) {
         if let Some(operation) = self.operation.take_if(|operation| operation.is_finished()) {
             match operation.await {
@@ -96,9 +210,12 @@ impl Tui {
                 KeyCode::Esc => self.passphrase_prompt = None,
                 KeyCode::Enter => {
                     if let Some(prompt) = self.passphrase_prompt.take() {
-                        self.start("Unlocking...", async move {
-                            drives::unlock_and_mount(&prompt.block, &prompt.passphrase).await
+                        let mut mounts = prompt.other_mounts;
+                        mounts.push(Mount {
+                            block: prompt.block,
+                            passphrase: Some(prompt.passphrase),
                         });
+                        self.mount(mounts);
                     }
                 }
                 _ => {}
@@ -129,20 +246,13 @@ impl Tui {
             }
             KeyCode::Char('m') => {
                 if let Some(b) = self.selected.clone() {
-                    if let drives::Encryption::Locked = b.encryption {
-                        self.passphrase_prompt = Some(PassphrasePrompt {
-                            block: b,
-                            passphrase: String::new(),
-                        });
-                    } else {
-                        self.start("Mounting...", async move { drives::mount(&b).await });
-                    }
+                    self.mount_selected(&b);
                 }
                 InputResult::None
             }
             KeyCode::Char('u') => {
                 if let Some(b) = self.selected.clone() {
-                    self.start("Unmounting...", async move { unmount(&b).await });
+                    self.unmount_selected(&b);
                 }
                 InputResult::None
             }
@@ -285,15 +395,38 @@ impl Tui {
     }
 }
 
-async fn unmount(block: &drives::Block) -> Result<(), String> {
-    match drives::unmount(block).await {
-        Err(udisks2::Error::DeviceBusy) => {
-            let mounts = drives::mount_points(block)
-                .await
-                .map_err(|error| error.to_string())?;
-            Err(busy::message(&block.dev, &busy::processes_using(&mounts)))
+async fn run_in_order(
+    selected_dev: &str,
+    operations: Vec<(drives::Block, impl Future<Output = udisks2::Result<()>>)>,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for (block, operation) in operations {
+        if let Err(error) = operation.await {
+            errors.push(error_text(selected_dev, &block, error).await);
         }
-        result => result.map_err(|error| error.to_string()),
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+async fn error_text(
+    selected_dev: &str,
+    block: &drives::Block,
+    mut error: udisks2::Error,
+) -> String {
+    if error == udisks2::Error::DeviceBusy {
+        match drives::mount_points(block).await {
+            Ok(mounts) => return busy::message(&block.dev, &busy::processes_using(&mounts)),
+            Err(mount_points_error) => error = mount_points_error,
+        }
+    }
+    if block.dev == selected_dev {
+        error.to_string()
+    } else {
+        format!("{}: {error}", block.dev)
     }
 }
 
@@ -368,6 +501,7 @@ mod tests {
             size: String::new(),
             usage: None,
             encryption: drives::Encryption::Locked,
+            ..drives::Block::default()
         };
         Tui {
             selected: Some(block),
@@ -444,6 +578,7 @@ mod tests {
                     size: "64 GB".to_owned(),
                     usage: None,
                     encryption: drives::Encryption::Unencrypted,
+                    ..drives::Block::default()
                 }],
             }],
             ..Default::default()
@@ -525,6 +660,7 @@ mod tests {
             size: String::new(),
             usage: None,
             encryption: drives::Encryption::Unencrypted,
+            ..drives::Block::default()
         }
     }
 
@@ -1002,5 +1138,202 @@ mod tests {
         let error = udisks2::Error::Zbus(udisks2::zbus::Error::InterfaceNotFound);
         tui.set_status(Err(error));
         assert_eq!(tui.last_status, "Error: Interface not found");
+    }
+
+    fn test_disk() -> drives::Block {
+        drives::Block {
+            is_partitioned: true,
+            ..udisks_block("/dev/mmtui_test", None)
+        }
+    }
+
+    fn partition(number: u8, filesystem: drives::Filesystem) -> drives::Block {
+        drives::Block {
+            partition_table: Some(test_disk().object_path),
+            filesystem,
+            ..udisks_block(&format!("/dev/mmtui_test{number}"), None)
+        }
+    }
+
+    fn locked_partition(number: u8) -> drives::Block {
+        drives::Block {
+            encryption: drives::Encryption::Locked,
+            ..partition(number, drives::Filesystem::Missing)
+        }
+    }
+
+    fn tui_with_disk(partitions: Vec<drives::Block>) -> Tui {
+        let mut tui = Tui::default();
+        show(&mut tui, [vec![test_disk()], partitions].concat());
+        assert!(selected(&tui).is_partitioned);
+        tui
+    }
+
+    fn enter_passphrase(tui: &mut Tui, dev: &str, passphrase: &str) {
+        let prompt = tui.passphrase_prompt.as_ref().expect("no prompt");
+        assert_eq!(prompt.block.dev, dev);
+        assert_eq!(prompt.passphrase, "");
+        assert!(tui.operation.is_none());
+        type_text(tui, passphrase);
+        press(tui, KeyCode::Enter);
+    }
+
+    // A disk has no filesystem of its own, so `m` and `u` on it are for its partitions.
+    // A partition that is already in the wanted state gives a false error, and a swap partition too.
+    // A partition of another disk must never change.
+    #[test]
+    fn keys_on_disk_are_for_its_partitions_that_can_change() {
+        use drives::Filesystem::{Missing, Mounted, NotMounted};
+        let of_other_disk = |filesystem| drives::Block {
+            partition_table: Some("/other".to_owned()),
+            ..partition(9, filesystem)
+        };
+        let tui = tui_with_disk(vec![
+            partition(1, NotMounted),
+            partition(2, Mounted),
+            partition(3, Missing),
+            locked_partition(4),
+            of_other_disk(NotMounted),
+            of_other_disk(Mounted),
+        ]);
+        let targets = |can_change| -> Vec<String> {
+            let targets = tui.targets(selected(&tui), can_change);
+            targets.into_iter().map(|block| block.dev).collect()
+        };
+        assert_eq!(
+            targets(drives::Block::can_mount),
+            ["/dev/mmtui_test1", "/dev/mmtui_test4"]
+        );
+        assert_eq!(targets(drives::Block::can_unmount), ["/dev/mmtui_test2"]);
+    }
+
+    // On a row that is not a partitioned disk, udisks decides if the operation is possible.
+    // Its error tells the user more than a list of targets that is empty.
+    #[test]
+    fn keys_on_other_rows_are_for_the_row_itself() {
+        let tui = tui_with_disk(vec![partition(1, drives::Filesystem::Missing)]);
+        let swap = partition(1, drives::Filesystem::Missing);
+        for can_change in [drives::Block::can_mount, drives::Block::can_unmount] {
+            let targets = tui.targets(&swap, can_change);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].dev, "/dev/mmtui_test1");
+        }
+    }
+
+    // Each LUKS partition can have its own passphrase, and a passphrase must go only to its own partition.
+    // The mount starts after the last prompt, because a second operation would hide the errors of the first.
+    #[tokio::test]
+    async fn mount_of_disk_asks_for_all_passphrases_before_it_starts() {
+        let mut tui = tui_with_disk(vec![
+            partition(1, drives::Filesystem::NotMounted),
+            locked_partition(2),
+            locked_partition(3),
+        ]);
+        press(&mut tui, KeyCode::Char('m'));
+        enter_passphrase(&mut tui, "/dev/mmtui_test2", "first");
+
+        let prompt = tui.passphrase_prompt.as_ref().expect("no second prompt");
+        let other_mounts: Vec<(&str, Option<&str>)> = prompt
+            .other_mounts
+            .iter()
+            .map(|mount| (mount.block.dev.as_str(), mount.passphrase.as_deref()))
+            .collect();
+        assert_eq!(
+            other_mounts,
+            [
+                ("/dev/mmtui_test1", None),
+                ("/dev/mmtui_test2", Some("first"))
+            ]
+        );
+
+        enter_passphrase(&mut tui, "/dev/mmtui_test3", "second");
+        assert!(tui.passphrase_prompt.is_none());
+        assert!(tui.operation.is_some());
+        assert_eq!(tui.last_status, "Unlocking...");
+    }
+
+    // Esc means that the user does not want the operation. A disk that is mounted in part is a surprise,
+    // also when the user already gave a passphrase for another partition.
+    #[tokio::test]
+    async fn escape_in_any_prompt_cancels_mount_of_full_disk() {
+        let mut tui = tui_with_disk(vec![
+            partition(1, drives::Filesystem::NotMounted),
+            locked_partition(2),
+            locked_partition(3),
+        ]);
+        press(&mut tui, KeyCode::Char('m'));
+        enter_passphrase(&mut tui, "/dev/mmtui_test2", "first");
+        press(&mut tui, KeyCode::Esc);
+        assert!(tui.passphrase_prompt.is_none());
+        assert!(tui.operation.is_none());
+        assert_eq!(tui.last_status, "");
+    }
+
+    // One key press on the system disk must not unmount /boot. The root filesystem can be on LVM,
+    // and then its partition has no filesystem that udisks can unmount.
+    // The user can still unmount /boot on its own row.
+    #[tokio::test]
+    async fn unmount_of_disk_with_root_filesystem_does_nothing() {
+        let boot = partition(1, drives::Filesystem::Mounted);
+        let root = drives::Block {
+            holds_root: true,
+            ..partition(2, drives::Filesystem::Missing)
+        };
+        let mut tui = tui_with_disk(vec![boot, root]);
+        press(&mut tui, KeyCode::Char('u'));
+        assert!(tui.operation.is_none());
+        assert_eq!(
+            tui.last_status,
+            "Error: /dev/mmtui_test has the root filesystem"
+        );
+
+        press(&mut tui, KeyCode::Down);
+        draw(&mut tui);
+        press(&mut tui, KeyCode::Char('u'));
+        assert!(tui.operation.is_some());
+    }
+
+    // "Ok" for an operation that did nothing tells the user that the disk is mounted, but it is not.
+    #[tokio::test]
+    async fn keys_on_disk_with_nothing_to_do_show_why() {
+        let mut tui = tui_with_disk(vec![partition(1, drives::Filesystem::Missing)]);
+        for (key, action) in [('m', "mount"), ('u', "unmount")] {
+            press(&mut tui, KeyCode::Char(key));
+            assert!(tui.operation.is_none());
+            assert_eq!(
+                tui.last_status,
+                format!("Error: nothing to {action} on /dev/mmtui_test")
+            );
+        }
+    }
+
+    // One bad partition must not stop the others, and the user must see each error with its device.
+    // The selected row already tells the device, so its error stays short.
+    #[tokio::test]
+    async fn failed_partition_does_not_stop_the_others() {
+        use udisks2::Error::{Failed, NotAuthorized};
+        let block = |number| partition(number, drives::Filesystem::NotMounted);
+        let operations = |results: [udisks2::Result<()>; 3]| {
+            (1..)
+                .zip(results)
+                .map(|(number, result)| (block(number), std::future::ready(result)))
+                .collect::<Vec<_>>()
+        };
+        let results = [Err(Failed), Ok(()), Err(NotAuthorized)];
+        assert_eq!(
+            run_in_order("/dev/mmtui_test", operations(results)).await,
+            Err(format!(
+                "/dev/mmtui_test1: {Failed}; /dev/mmtui_test3: {NotAuthorized}"
+            ))
+        );
+        assert_eq!(
+            run_in_order("/dev/mmtui_test", operations([Ok(()), Ok(()), Ok(())])).await,
+            Ok(())
+        );
+        let selected_partition = vec![(block(1), std::future::ready(Err(Failed)))];
+        assert_eq!(
+            run_in_order("/dev/mmtui_test1", selected_partition).await,
+            Err(Failed.to_string())
+        );
     }
 }
