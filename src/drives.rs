@@ -1,5 +1,9 @@
-use crate::{config::Config, mountpoints};
-use std::collections::HashMap;
+use crate::{
+    config::Config,
+    mountpoints,
+    space::{Space, SpaceReader},
+};
+use std::collections::{HashMap, HashSet};
 use tokio::sync::OnceCell;
 use udisks2::zbus::{
     fdo::ManagedObjects,
@@ -20,6 +24,13 @@ pub struct Cleartext {
     pub devices: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Usage {
+    pub used: String,
+    pub free: String,
+    pub percent: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Block {
     pub object_path: String,
@@ -30,6 +41,7 @@ pub struct Block {
     pub fstype: String,
     pub mounted: bool,
     pub size: String,
+    pub usage: Option<Usage>,
     pub encryption: Encryption,
 }
 
@@ -45,6 +57,13 @@ impl Block {
             Encryption::Unlocked(cleartext) => cleartext.object_path.clone(),
             Encryption::Unencrypted | Encryption::Locked => self.object_path.clone(),
         }
+    }
+
+    fn mounted_path(&self) -> Option<&String> {
+        // A statvfs call on an autofs path starts the automount.
+        self.mount
+            .as_ref()
+            .filter(|_| self.mounted && self.fstype != "autofs")
     }
 }
 
@@ -140,6 +159,7 @@ fn block_from(
         size: property(interfaces, BLOCK, "Size")
             .map(size_text)
             .unwrap_or_default(),
+        usage: None,
         encryption: encryption_of(objects, interfaces)?,
     })
 }
@@ -179,14 +199,25 @@ pub async fn collect_drives_from_udisk() -> udisks2::Result<Vec<Drive>> {
         .await
         .unwrap_or_default();
     Ok(drives_from_objects(&objects, |size| {
-        client.size_for_display(size, true, false)
+        size_for_display(client, size)
     }))
 }
 
-pub async fn collect_all(config: &Config) -> udisks2::Result<Vec<Drive>> {
+fn size_for_display(client: &udisks2::Client, size: u64) -> String {
+    client.size_for_display(size, true, false)
+}
+
+pub async fn collect_all(
+    config: &Config,
+    space_reader: &mut SpaceReader,
+) -> udisks2::Result<Vec<Drive>> {
+    let client = shared_client().await?;
     let drives = collect_drives_from_udisk().await?;
     let mounts = mountpoints::MountPoint::collect(config);
-    Ok(merge_mounts(drives, mounts))
+    let mut drives = merge_mounts(drives, mounts);
+    let spaces = space_reader.read(mounted_paths(&drives)).await;
+    add_usage(&mut drives, &spaces, |size| size_for_display(client, size));
+    Ok(drives)
 }
 
 fn merge_mounts(mut drives: Vec<Drive>, mounts: Vec<mountpoints::MountPoint>) -> Vec<Drive> {
@@ -217,6 +248,7 @@ fn merge_mounts(mut drives: Vec<Drive>, mounts: Vec<mountpoints::MountPoint>) ->
                 fstype: i.fs,
                 mounted: i.mounted,
                 size: String::new(),
+                usage: None,
                 encryption: Encryption::Unencrypted,
             });
         }
@@ -229,6 +261,35 @@ fn merge_mounts(mut drives: Vec<Drive>, mounts: Vec<mountpoints::MountPoint>) ->
     }
 
     drives
+}
+
+fn mounted_paths(drives: &[Drive]) -> HashSet<String> {
+    drives
+        .iter()
+        .flat_map(|drive| &drive.blocks)
+        .filter_map(Block::mounted_path)
+        .cloned()
+        .collect()
+}
+
+fn add_usage(
+    drives: &mut [Drive],
+    spaces: &HashMap<String, Space>,
+    size_text: impl Fn(u64) -> String,
+) {
+    for block in drives.iter_mut().flat_map(|drive| &mut drive.blocks) {
+        let Some(space) = block.mounted_path().and_then(|path| spaces.get(path)) else {
+            continue;
+        };
+        if block.size.is_empty() {
+            block.size = size_text(space.total);
+        }
+        block.usage = Some(Usage {
+            used: size_text(space.used),
+            free: size_text(space.free),
+            percent: format!("{}%", space.used_percent),
+        });
+    }
 }
 
 pub async fn mount(block: &Block) -> udisks2::Result<()> {
@@ -336,6 +397,7 @@ mod tests {
             fstype: "crypto_LUKS".to_owned(),
             mounted: false,
             size: String::new(),
+            usage: None,
             encryption,
         }
     }
@@ -423,6 +485,69 @@ mod tests {
         let block = block_of(&drives, "/dev/sdb1");
         assert_eq!(block.mount.as_deref(), Some("/run/media/user/data"));
         assert!(block.mounted);
+    }
+
+    // statvfs on the path of an automount that is not used yet starts its mount, for example a connection to a NAS.
+    // An fstab path where nothing is mounted belongs to the filesystem of its parent directory.
+    #[test]
+    fn space_is_read_only_from_real_mounts() {
+        let automount = mountpoints::MountPoint {
+            fs: "autofs".to_owned(),
+            ..mount_line("systemd-1", "/mnt/nas", true)
+        };
+        let mounts = vec![
+            mount_line("/dev/sda2", "/", true),
+            automount,
+            mount_line("mega:", "/mnt/mega", true),
+            mount_line("/dev/sdb1", "/mnt/backup", false),
+        ];
+        let drives = merge_mounts(vec![drive_with_block("/dev/sda2")], mounts);
+        assert_eq!(
+            mounted_paths(&drives),
+            HashSet::from(["/".to_owned(), "/mnt/mega".to_owned()])
+        );
+    }
+
+    // udisks does not know network and FUSE mounts, so only the filesystem tells their size.
+    // A device that udisks knows keeps the size of the device, which is larger than its filesystem.
+    #[test]
+    fn usage_goes_to_the_row_of_its_mount() {
+        let mounts = vec![
+            mount_line("/dev/sda2", "/", true),
+            mount_line("mega:", "/mnt/mega", true),
+            mount_line("dead-server:", "/mnt/dead", true),
+        ];
+        let mut disk = drive_with_block("/dev/sda2");
+        disk.blocks[0].size = "device size".to_owned();
+        let mut drives = merge_mounts(vec![disk], mounts);
+        let space = |total, used, free, used_percent| Space {
+            total,
+            used,
+            free,
+            used_percent,
+        };
+        let spaces = HashMap::from([
+            ("/".to_owned(), space(100, 74, 22, 78)),
+            ("/mnt/mega".to_owned(), space(20, 8, 12, 40)),
+        ]);
+        add_usage(&mut drives, &spaces, |size| format!("{size} B"));
+
+        let disk = block_of(&drives, "/dev/sda2");
+        assert_eq!(disk.size, "device size");
+        assert_eq!(
+            disk.usage,
+            Some(Usage {
+                used: "74 B".to_owned(),
+                free: "22 B".to_owned(),
+                percent: "78%".to_owned(),
+            })
+        );
+        let mega = block_of(&drives, "mega:");
+        assert_eq!(mega.size, "20 B");
+        assert_eq!(mega.usage.as_ref().unwrap().percent, "40%");
+        let dead = block_of(&drives, "dead-server:");
+        assert_eq!(dead.size, "");
+        assert_eq!(dead.usage, None);
     }
 
     const DISK: &str = "/org/freedesktop/UDisks2/drives/disk";

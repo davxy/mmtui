@@ -2,9 +2,10 @@ mod busy;
 mod config;
 mod drives;
 mod mountpoints;
+mod space;
 mod tui;
 
-use crate::config::Config;
+use crate::{config::Config, space::SpaceReader};
 use crossterm::{
     event::{Event, EventStream, KeyEventKind},
     execute,
@@ -40,8 +41,9 @@ async fn main() -> udisks2::Result<()> {
         Arc::new(Mutex::new(Ok(Vec::new())));
     let s = state.clone();
     tokio::spawn(async move {
+        let mut space_reader = SpaceReader::default();
         loop {
-            let scan = drives::collect_all(&config).await;
+            let scan = drives::collect_all(&config, &mut space_reader).await;
             *s.lock().await = scan.map_err(|error| format!("udisks: {error}"));
             tokio::time::sleep(Duration::from_millis(500)).await;
         }

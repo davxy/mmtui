@@ -43,6 +43,7 @@ const HELP: [(&str, &str); 7] = [
 ];
 const PROMPT_HELP: &str = "Enter - Unlock⋮Esc - Cancel";
 const MAX_MOUNT_TEXT_LENGTH: usize = 30;
+const PERCENT_WIDTH: u16 = 4;
 
 impl Tui {
     pub fn update(&mut self, scan: &Result<Vec<drives::Drive>, String>) {
@@ -224,16 +225,18 @@ impl Tui {
 
         let rows = rows.iter().map(|i| {
             let mount = short_mount_path(i);
+            let percent = i.usage.as_ref().map(|usage| usage.percent.clone());
             Row::new(vec![
-                Span::raw(i.dev.clone()),
-                Span::raw(i.label.clone()),
-                Span::raw(i.fstype.clone()),
+                Line::raw(i.dev.clone()),
+                Line::raw(i.label.clone()),
+                Line::raw(i.fstype.clone()),
                 if i.mounted {
-                    Span::raw(mount)
+                    Line::raw(mount)
                 } else {
-                    mount.dim()
+                    Line::from(mount.dim())
                 },
-                Span::raw(i.size.clone()),
+                Line::raw(i.size.clone()).right_aligned(),
+                Line::raw(percent.unwrap_or_default()).right_aligned(),
             ])
         });
         let widths = [
@@ -242,6 +245,7 @@ impl Tui {
             Constraint::Fill(max_fstype_field_length),
             Constraint::Fill(max_mount_field_length),
             Constraint::Length(max_size_field_length),
+            Constraint::Length(PERCENT_WIDTH),
         ];
         let table = Table::new(rows, widths)
             .row_highlight_style(Color::Green)
@@ -255,13 +259,14 @@ impl Tui {
                     Some(mnt_point) if s.mounted => format!(" mounted to {mnt_point:?}"),
                     _ => String::new(),
                 };
+                let usage = usage_text(s);
                 let model = match self.drive_model(s) {
                     Some(model) => format!(" model: {model:?}"),
                     None => String::new(),
                 };
 
                 format!(
-                    "dev: {:?}{model} label: {:?} type: {:?} size {}{mounted}",
+                    "dev: {:?}{model} label: {:?} type: {:?} size {}{usage}{mounted}",
                     s.dev, s.label, s.fstype, s.size
                 )
             }
@@ -336,6 +341,16 @@ fn short_mount_path(block: &drives::Block) -> String {
     format!("{start}…")
 }
 
+fn usage_text(block: &drives::Block) -> String {
+    match &block.usage {
+        Some(usage) => format!(
+            " used {} ({}) free {}",
+            usage.used, usage.percent, usage.free
+        ),
+        None => String::new(),
+    }
+}
+
 fn same_device(first: &drives::Block, second: &drives::Block) -> bool {
     // Rows from /proc/self/mounts and fstab have no udisks object path.
     if first.object_path.is_empty() {
@@ -363,6 +378,7 @@ mod tests {
             fstype: "crypto_LUKS".to_owned(),
             mounted: false,
             size: String::new(),
+            usage: None,
             encryption: drives::Encryption::Locked,
         };
         Tui {
@@ -438,6 +454,7 @@ mod tests {
                     fstype: "exfat".to_owned(),
                     mounted: true,
                     size: "64 GB".to_owned(),
+                    usage: None,
                     encryption: drives::Encryption::Unencrypted,
                 }],
             }],
@@ -518,6 +535,7 @@ mod tests {
             fstype: String::new(),
             mounted: mount.is_some(),
             size: String::new(),
+            usage: None,
             encryption: drives::Encryption::Unencrypted,
         }
     }
@@ -678,6 +696,72 @@ mod tests {
         show(&mut tui, vec![udisks_block("/dev/sda1", Some("/mnt/data"))]);
         let screen = draw(&mut tui);
         assert!(screen.contains(r#"mounted to "/mnt/data""#), "{screen}");
+    }
+
+    fn block_with_usage(dev: &str, size: &str, percent: &str) -> drives::Block {
+        drives::Block {
+            size: size.to_owned(),
+            usage: Some(drives::Usage {
+                used: "67 MiB".to_owned(),
+                free: "443 MiB".to_owned(),
+                percent: percent.to_owned(),
+            }),
+            ..udisks_block(dev, Some("/mnt/data"))
+        }
+    }
+
+    // The user looks for the disk that is almost full. The numbers are easy to compare
+    // only when they end in the same column. The space of a device that is not mounted is not known.
+    #[test]
+    fn table_shows_used_percent_in_one_column() {
+        let not_mounted = drives::Block {
+            size: "58 GiB".to_owned(),
+            ..udisks_block("/dev/sdc1", None)
+        };
+        let rows = vec![
+            block_with_usage("/dev/sda1", "511 MiB", "7%"),
+            block_with_usage("/dev/sdb1", "4.0 TiB", "100%"),
+            not_mounted,
+        ];
+        let mut tui = Tui {
+            drv: vec![drive(rows)],
+            ..Tui::default()
+        };
+        let screen = draw(&mut tui);
+        let row = |dev: &str| {
+            let row = screen
+                .lines()
+                .find(|line| line.starts_with('│') && line.contains(dev))
+                .unwrap();
+            row.trim_end_matches('│').trim_end().to_owned()
+        };
+        assert!(row("/dev/sda1").ends_with("511 MiB   7%"), "{screen}");
+        assert!(row("/dev/sdb1").ends_with("4.0 TiB 100%"), "{screen}");
+        assert!(row("/dev/sdc1").ends_with("58 GiB"), "{screen}");
+        let end = |text: &str| {
+            let row = row(&text[..9]);
+            let size = &text[10..];
+            row[..row.find(size).unwrap() + size.len()].chars().count()
+        };
+        assert_eq!(end("/dev/sda1 511 MiB"), end("/dev/sdc1 58 GiB"));
+    }
+
+    // The percent in the table does not tell if a large file fits. The info line has the exact numbers.
+    #[test]
+    fn info_line_shows_used_and_free_space() {
+        let mut tui = Tui::default();
+        show(
+            &mut tui,
+            vec![block_with_usage("/dev/sda1", "511 MiB", "14%")],
+        );
+        let info: String = draw(&mut tui)
+            .lines()
+            .filter(|line| !line.starts_with('│'))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expected = r#"size 511 MiB used 67 MiB (14%) free 443 MiB mounted to "/mnt/data""#;
+        assert!(info.contains(expected), "{info}");
     }
 
     // udisks can stop or fail. The user must see why the list is empty or old.
