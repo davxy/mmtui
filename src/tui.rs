@@ -175,10 +175,25 @@ impl Tui {
             .filter(|model| !model.is_empty())
     }
 
+    fn details(&self, block: &drives::Block) -> impl Iterator<Item = Line<'static>> {
+        let model = self.drive_model(block).map(str::to_owned);
+        let usage = block
+            .usage
+            .as_ref()
+            .map(|usage| format!("used {}   free {}", usage.used, usage.free));
+        let model_and_usage: Vec<String> = model.into_iter().chain(usage).collect();
+        let mount = block.mount.clone().filter(|_| block.mounted);
+        [model_and_usage.join("   "), mount.unwrap_or_default()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            // A label can contain an escape sequence, and ratatui sends it to the terminal.
+            .map(|text| Line::from(text.replace(char::is_control, "\u{FFFD}")))
+    }
+
     pub fn draw(&mut self, frame: &mut Frame) {
         let layout = Layout::default()
             .direction(ratatui::layout::Direction::Vertical)
-            .constraints(vec![Constraint::Fill(1), Constraint::Length(5)])
+            .constraints(vec![Constraint::Fill(1), Constraint::Length(4)])
             .split(frame.area());
 
         let block = Block::bordered()
@@ -253,32 +268,15 @@ impl Tui {
 
         frame.render_stateful_widget(table, table_area, &mut self.ts);
 
-        let descr = match &self.selected {
-            Some(s) => {
-                let mounted = match &s.mount {
-                    Some(mnt_point) if s.mounted => format!(" mounted to {mnt_point:?}"),
-                    _ => String::new(),
-                };
-                let usage = usage_text(s);
-                let model = match self.drive_model(s) {
-                    Some(model) => format!(" model: {model:?}"),
-                    None => String::new(),
-                };
-
-                format!(
-                    "dev: {:?}{model} label: {:?} type: {:?} size {}{usage}{mounted}",
-                    s.dev, s.label, s.fstype, s.size
-                )
-            }
-            None => String::new(),
-        };
-
         let status = match &self.scan_error {
             Some(error) => format!("Error: {error}"),
             None => self.last_status.clone(),
         };
-        let info = Paragraph::new(vec![Line::from(status), help_line(), Line::from(descr)])
-            .wrap(Wrap { trim: true });
+        let mut info = vec![Line::from(status), help_line()];
+        if let Some(selected) = &self.selected {
+            info.extend(self.details(selected));
+        }
+        let info = Paragraph::new(info).wrap(Wrap { trim: true });
         frame.render_widget(info, layout[1]);
 
         if let Some(prompt) = &self.passphrase_prompt {
@@ -339,16 +337,6 @@ fn short_mount_path(block: &drives::Block) -> String {
     }
     let start: String = path.chars().take(MAX_MOUNT_TEXT_LENGTH - 1).collect();
     format!("{start}…")
-}
-
-fn usage_text(block: &drives::Block) -> String {
-    match &block.usage {
-        Some(usage) => format!(
-            " used {} ({}) free {}",
-            usage.used, usage.percent, usage.free
-        ),
-        None => String::new(),
-    }
 }
 
 fn same_device(first: &drives::Block, second: &drives::Block) -> bool {
@@ -584,6 +572,17 @@ mod tests {
             .join("\n")
     }
 
+    fn details(tui: &mut Tui) -> Vec<String> {
+        let screen = draw(tui);
+        let (_, after_help) = screen.split_once("q quit").unwrap();
+        after_help
+            .trim_end()
+            .lines()
+            .skip(1)
+            .map(|line| line.trim_end().to_owned())
+            .collect()
+    }
+
     fn show(tui: &mut Tui, blocks: Vec<drives::Block>) {
         tui.drv = vec![drive(blocks)];
         draw(tui);
@@ -651,9 +650,10 @@ mod tests {
     }
 
     // A device name such as /dev/sdc1 does not tell which disk or stick the row is.
-    // The info line must show the model of the drive of the selected row, not of another drive.
+    // The details must show the model of the drive of the selected row, not of another drive.
+    // The other fields are already in the table, and a second copy makes the model hard to find.
     #[test]
-    fn info_line_shows_model_of_selected_drive() {
+    fn details_show_only_model_of_selected_drive() {
         let mut tui = Tui {
             drv: vec![
                 drive_with_model("/disk", "WDC WD30EFRX-68EUZN0", "/dev/sda1"),
@@ -663,23 +663,21 @@ mod tests {
         };
         draw(&mut tui);
         tui.input(KeyCode::Down.into());
-        let screen = draw(&mut tui);
-        assert!(screen.contains(r#"model: "SanDisk 3.2Gen1""#), "{screen}");
-        assert!(!screen.contains("WDC"), "{screen}");
+        assert_eq!(details(&mut tui), ["SanDisk 3.2Gen1"]);
     }
 
-    // Loop devices and fstab lines have no udisks drive. An empty model text is only noise.
+    // Loop devices and fstab lines have no udisks drive. An empty line for the model is only noise.
     #[test]
-    fn info_line_has_no_model_without_drive_model() {
+    fn details_have_no_gap_without_drive_model() {
         let mut tui = Tui::default();
         show(&mut tui, vec![fstab_block("UUID=1234", "/home")]);
-        assert!(!draw(&mut tui).contains("model"));
+        assert_eq!(details(&mut tui), ["/home"]);
     }
 
     // A device that is not mounted has no mount to describe, so a text for this state is only noise.
     // The path of an fstab line is already in the table. A real mount must still show.
     #[test]
-    fn info_line_has_mount_text_only_for_mounted_device() {
+    fn details_have_mount_path_only_for_mounted_device() {
         let not_mounted_fstab_line = drives::Block {
             mounted: false,
             ..fstab_block("UUID=1234", "/mnt/backup")
@@ -687,15 +685,12 @@ mod tests {
         for row in [udisks_block("/dev/sdc1", None), not_mounted_fstab_line] {
             let mut tui = Tui::default();
             show(&mut tui, vec![row]);
-            let screen = draw(&mut tui);
-            assert!(!screen.contains("mounted"), "{screen}");
-            assert!(screen.matches("/mnt/backup").count() <= 1, "{screen}");
+            assert_eq!(details(&mut tui), [""; 0]);
         }
 
         let mut tui = Tui::default();
         show(&mut tui, vec![udisks_block("/dev/sda1", Some("/mnt/data"))]);
-        let screen = draw(&mut tui);
-        assert!(screen.contains(r#"mounted to "/mnt/data""#), "{screen}");
+        assert_eq!(details(&mut tui), ["/mnt/data"]);
     }
 
     fn block_with_usage(dev: &str, size: &str, percent: &str) -> drives::Block {
@@ -746,22 +741,45 @@ mod tests {
         assert_eq!(end("/dev/sda1 511 MiB"), end("/dev/sdc1 58 GiB"));
     }
 
-    // The percent in the table does not tell if a large file fits. The info line has the exact numbers.
+    // The percent in the table does not tell if a large file fits. The details have the exact numbers.
     #[test]
-    fn info_line_shows_used_and_free_space() {
+    fn details_show_model_used_and_free_space_and_mount_path() {
+        let mut stick = drive_with_model("/stick", "SanDisk 3.2Gen1", "/dev/sdc1");
+        stick.blocks = vec![drives::Block {
+            drive_path: stick.object_path.clone(),
+            ..block_with_usage("/dev/sdc1", "511 MiB", "14%")
+        }];
+        let mut tui = Tui {
+            drv: vec![stick],
+            ..Tui::default()
+        };
+        assert_eq!(
+            details(&mut tui),
+            ["SanDisk 3.2Gen1   used 67 MiB   free 443 MiB", "/mnt/data"]
+        );
+    }
+
+    // A disk image can have any bytes in its label, and the label can become a part of the mount path.
+    // An escape sequence that reaches the terminal can change the screen, for example hide a device.
+    #[test]
+    fn details_have_no_control_characters() {
         let mut tui = Tui::default();
         show(
             &mut tui,
-            vec![block_with_usage("/dev/sda1", "511 MiB", "14%")],
+            vec![udisks_block("/dev/sdc1", Some("/mnt/a\u{1b}[2Jb\tc"))],
         );
-        let info: String = draw(&mut tui)
-            .lines()
-            .filter(|line| !line.starts_with('│'))
-            .flat_map(str::split_whitespace)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let expected = r#"size 511 MiB used 67 MiB (14%) free 443 MiB mounted to "/mnt/data""#;
-        assert!(info.contains(expected), "{info}");
+        assert_eq!(details(&mut tui), ["/mnt/a\u{FFFD}[2Jb\u{FFFD}c"]);
+    }
+
+    // The details need only two lines. In a small terminal each line more is one device less in the table.
+    #[test]
+    fn table_uses_all_lines_that_details_do_not_need() {
+        let devices: Vec<String> = (1..=12).map(|number| format!("/dev/sda{number}")).collect();
+        let rows = devices.iter().map(|dev| udisks_block(dev, None)).collect();
+        let mut tui = Tui::default();
+        show(&mut tui, rows);
+        let screen = draw(&mut tui);
+        assert!(screen.contains("/dev/sda12"), "{screen}");
     }
 
     // udisks can stop or fail. The user must see why the list is empty or old.
@@ -900,13 +918,15 @@ mod tests {
     }
 
     // udisks names the mount directory of a filesystem without a label by its UUID, so the path is long.
-    // The table shows only the start of a long path, but `l` must still go to the full path.
+    // The table shows only the start of a long path, but `l` must still go to the full path,
+    // and the details are the only place where the user can read it.
     #[test]
-    fn long_mount_path_is_short_in_table_but_full_for_cd() {
+    fn long_mount_path_is_short_in_table_but_full_for_cd_and_details() {
         let mut tui = Tui::default();
         let uuid_path = "/run/media/user/d06c58e9-6860-4a35-a0c0-acd309f8854e";
         show(&mut tui, vec![udisks_block("/dev/sdc1", Some(uuid_path))]);
         assert!(draw(&mut tui).contains("/run/media/user/d06c58e9-6860…"));
+        assert_eq!(details(&mut tui), [uuid_path]);
         let result = tui.input(KeyCode::Right.into());
         assert!(matches!(result, InputResult::QuitChangeDirectory(path) if path == uuid_path));
     }
