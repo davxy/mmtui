@@ -56,7 +56,7 @@ impl Mount {
         self.passphrase.is_none() && matches!(self.block.encryption, drives::Encryption::Locked)
     }
 
-    async fn run(self) -> udisks2::Result<String> {
+    async fn run(self) -> Result<String, drives::Error> {
         match self.passphrase {
             Some(passphrase) => drives::unlock_and_mount(&self.block, &passphrase).await,
             None => drives::mount(&self.block).await,
@@ -90,9 +90,10 @@ impl Tui {
     }
 
     fn set_status(&mut self, res: Result<(), impl Display>) {
-        self.last_status = match res {
+        self.last_status = match res.map_err(|error| error.to_string()) {
             Ok(()) => String::from("Ok"),
-            Err(e) => format!("Error: {e}"),
+            Err(error) if error.starts_with("Error ") => error,
+            Err(error) => format!("Error: {error}"),
         }
     }
 
@@ -506,7 +507,10 @@ impl Tui {
 
 async fn run_in_order<T>(
     selected_dev: &str,
-    operations: Vec<(drives::Block, impl Future<Output = udisks2::Result<T>>)>,
+    operations: Vec<(
+        drives::Block,
+        impl Future<Output = Result<T, drives::Error>>,
+    )>,
 ) -> Result<Vec<T>, String> {
     let mut results = Vec::new();
     let mut errors = Vec::new();
@@ -525,28 +529,29 @@ async fn run_in_order<T>(
 
 async fn unmount_and_remove(
     selected_dev: &str,
-    unmounts: Vec<(drives::Block, impl Future<Output = udisks2::Result<()>>)>,
-    removal: impl Future<Output = udisks2::Result<()>>,
+    unmounts: Vec<(
+        drives::Block,
+        impl Future<Output = Result<(), drives::Error>>,
+    )>,
+    removal: impl Future<Output = Result<(), drives::Error>>,
 ) -> Result<(), String> {
     run_in_order(selected_dev, unmounts).await?;
     removal.await.map_err(|error| error.to_string())
 }
 
-async fn error_text(
-    selected_dev: &str,
-    block: &drives::Block,
-    mut error: udisks2::Error,
-) -> String {
-    if error == udisks2::Error::DeviceBusy {
+async fn error_text(selected_dev: &str, block: &drives::Block, mut error: drives::Error) -> String {
+    if error.cause == udisks2::Error::DeviceBusy {
         match drives::mount_points(block).await {
             Ok(mounts) => return busy::message(&block.dev, &busy::processes_using(&mounts)),
-            Err(mount_points_error) => error = mount_points_error,
+            Err(mount_points_error) => error = mount_points_error.into(),
         }
     }
-    if block.dev == selected_dev {
-        error.to_string()
+    let text = error.to_string();
+    if block.dev == selected_dev || text.contains(&block.dev) {
+        text
     } else {
-        format!("{}: {error}", block.dev)
+        let text = text.strip_prefix("Error ").unwrap_or(&text);
+        format!("{}: {text}", block.dev)
     }
 }
 
@@ -1393,6 +1398,58 @@ mod tests {
         assert_eq!(tui.last_status, "Error: Interface not found");
     }
 
+    // Many udisks texts start with "Error", and "Error: Error" looks like a fault of mmtui.
+    #[test]
+    fn status_has_the_word_error_only_once() {
+        let mut tui = Tui::default();
+        for (error, status) in [
+            (
+                "Error unlocking /dev/sda2: bad",
+                "Error unlocking /dev/sda2: bad",
+            ),
+            ("Not authorized", "Error: Not authorized"),
+        ] {
+            tui.set_status(Err(error));
+            assert_eq!(tui.last_status, status);
+        }
+    }
+
+    // On a full disk the user must see which partition failed. udisks names an open LUKS partition only
+    // by its cleartext device, which the table does not show.
+    #[tokio::test]
+    async fn error_names_the_partition_once() {
+        let cases = [
+            (
+                "/dev/mmtui_test",
+                "Error unmounting /dev/mmtui_test1: bad",
+                "Error unmounting /dev/mmtui_test1: bad",
+            ),
+            (
+                "/dev/mmtui_test",
+                "Error mounting /dev/dm-0: bad",
+                "/dev/mmtui_test1: mounting /dev/dm-0: bad",
+            ),
+            (
+                "/dev/mmtui_test",
+                "Not authorized",
+                "/dev/mmtui_test1: Not authorized",
+            ),
+            (
+                "/dev/mmtui_test1",
+                "Error mounting /dev/dm-0: bad",
+                "Error mounting /dev/dm-0: bad",
+            ),
+        ];
+        let block = partition(1, drives::Filesystem::Mounted);
+        for (selected_dev, text, expected) in cases {
+            let error = drives::Error {
+                cause: udisks2::Error::Failed,
+                text: Some(text.to_owned()),
+            };
+            assert_eq!(error_text(selected_dev, &block, error).await, expected);
+        }
+    }
+
     fn test_disk() -> drives::Block {
         drives::Block {
             is_partitioned: true,
@@ -1834,12 +1891,15 @@ mod tests {
                 .zip(unmounts)
                 .map(|(number, result)| {
                     let block = partition(number, drives::Filesystem::Mounted);
-                    (block, std::future::ready(result))
+                    (
+                        block,
+                        std::future::ready(result.map_err(drives::Error::from)),
+                    )
                 })
                 .collect();
             let removal = async {
                 is_removed = true;
-                removal
+                removal.map_err(drives::Error::from)
             };
             let result = unmount_and_remove("/dev/mmtui_test", unmounts, removal).await;
             (result, is_removed)
@@ -1864,7 +1924,12 @@ mod tests {
         let operations = |results: [udisks2::Result<()>; 3]| {
             (1..)
                 .zip(results)
-                .map(|(number, result)| (block(number), std::future::ready(result)))
+                .map(|(number, result)| {
+                    (
+                        block(number),
+                        std::future::ready(result.map_err(drives::Error::from)),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         let results = [Err(Failed), Ok(()), Err(NotAuthorized)];
@@ -1878,7 +1943,7 @@ mod tests {
             run_in_order("/dev/mmtui_test", operations([Ok(()), Ok(()), Ok(())])).await,
             Ok(vec![(), (), ()])
         );
-        let selected_partition = vec![(block(1), std::future::ready(Err::<(), _>(Failed)))];
+        let selected_partition = vec![(block(1), std::future::ready(Err::<(), _>(Failed.into())))];
         assert_eq!(
             run_in_order("/dev/mmtui_test1", selected_partition).await,
             Err(Failed.to_string())

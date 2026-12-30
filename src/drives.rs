@@ -5,14 +5,52 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     path::Path,
 };
 use tokio::sync::OnceCell;
 use udisks2::zbus::{
+    self,
     fdo::ManagedObjects,
     names::OwnedInterfaceName,
-    zvariant::{OwnedObjectPath, OwnedValue},
+    zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
+
+// The udisks2 crate drops the text that udisks sends with an error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Error {
+    pub cause: udisks2::Error,
+    pub text: Option<String>,
+}
+
+impl From<udisks2::Error> for Error {
+    fn from(cause: udisks2::Error) -> Self {
+        Self { cause, text: None }
+    }
+}
+
+impl From<zbus::Error> for Error {
+    fn from(error: zbus::Error) -> Self {
+        let text = match &error {
+            zbus::Error::MethodError(_, text, _) => text.as_deref().unwrap_or_default(),
+            _ => "",
+        };
+        let text = text.trim().lines().collect::<Vec<_>>().join(" ");
+        Self {
+            text: Some(text).filter(|text| !text.is_empty()),
+            cause: error.into(),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.text {
+            Some(text) => formatter.write_str(text),
+            None => self.cause.fmt(formatter),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub enum Encryption {
@@ -421,73 +459,57 @@ fn add_usage(
     }
 }
 
-pub async fn mount(block: &Block) -> udisks2::Result<String> {
-    let client = shared_client().await?;
-
-    client
-        .object(block.filesystem_path())?
-        .filesystem()
-        .await?
-        .mount(HashMap::new())
-        .await
+async fn object(path: &str) -> udisks2::Result<udisks2::Object> {
+    Ok(shared_client().await?.object(path)?)
 }
 
-pub async fn unlock_and_mount(block: &Block, passphrase: &str) -> udisks2::Result<String> {
-    let client = shared_client().await?;
+fn no_options() -> HashMap<&'static str, Value<'static>> {
+    HashMap::new()
+}
 
-    let cleartext_path = client
-        .object(block.object_path.clone())?
-        .encrypted()
-        .await?
-        .unlock(passphrase, HashMap::new())
+async fn mount_filesystem(object_path: &str) -> Result<String, Error> {
+    let filesystem = object(object_path).await?.filesystem().await?;
+    Ok(filesystem.inner().call("Mount", &(no_options(),)).await?)
+}
+
+async fn unmount_filesystem(object_path: &str) -> Result<(), Error> {
+    let filesystem = object(object_path).await?.filesystem().await?;
+    Ok(filesystem.inner().call("Unmount", &(no_options(),)).await?)
+}
+
+pub async fn mount(block: &Block) -> Result<String, Error> {
+    mount_filesystem(&block.filesystem_path()).await
+}
+
+pub async fn unlock_and_mount(block: &Block, passphrase: &str) -> Result<String, Error> {
+    let encrypted = object(&block.object_path).await?.encrypted().await?;
+    let cleartext_path: OwnedObjectPath = encrypted
+        .inner()
+        .call("Unlock", &(passphrase, no_options()))
         .await?;
-    client
-        .object(cleartext_path)?
-        .filesystem()
-        .await?
-        .mount(HashMap::new())
-        .await
+    mount_filesystem(&cleartext_path).await
 }
 
-pub async fn unmount(block: &Block) -> udisks2::Result<()> {
-    let client = shared_client().await?;
-
-    if let Encryption::Unlocked(cleartext) = &block.encryption {
-        if let Ok(filesystem) = client
-            .object(cleartext.object_path.clone())?
-            .filesystem()
-            .await
-        {
-            if !filesystem.mount_points().await?.is_empty() {
-                filesystem.unmount(HashMap::new()).await?;
-            }
+pub async fn unmount(block: &Block) -> Result<(), Error> {
+    let Encryption::Unlocked(cleartext) = &block.encryption else {
+        return unmount_filesystem(&block.object_path).await;
+    };
+    if let Ok(filesystem) = object(&cleartext.object_path).await?.filesystem().await {
+        if !filesystem.mount_points().await?.is_empty() {
+            unmount_filesystem(&cleartext.object_path).await?;
         }
-        client
-            .object(block.object_path.clone())?
-            .encrypted()
-            .await?
-            .lock(HashMap::new())
-            .await?;
-        return Ok(());
     }
-
-    client
-        .object(block.object_path.clone())?
-        .filesystem()
-        .await?
-        .unmount(HashMap::new())
-        .await?;
-
-    Ok(())
+    let encrypted = object(&block.object_path).await?.encrypted().await?;
+    Ok(encrypted.inner().call("Lock", &(no_options(),)).await?)
 }
 
-pub async fn unmount_everywhere(block: &Block) -> udisks2::Result<()> {
-    let client = shared_client().await?;
+pub async fn unmount_everywhere(block: &Block) -> Result<(), Error> {
+    let path = block.filesystem_path();
 
     // One udisks call removes only one mount point.
-    if let Ok(filesystem) = client.object(block.filesystem_path())?.filesystem().await {
+    if let Ok(filesystem) = object(&path).await?.filesystem().await {
         for _ in filesystem.mount_points().await?.iter().skip(1) {
-            filesystem.unmount(HashMap::new()).await?;
+            unmount_filesystem(&path).await?;
         }
     }
     unmount(block).await
@@ -506,22 +528,51 @@ pub async fn mount_points(block: &Block) -> udisks2::Result<Vec<String>> {
     Ok(mount_points.iter().map(|path| device_name(path)).collect())
 }
 
-pub async fn remove_drive(drive_path: &str, removal: Removal) -> udisks2::Result<()> {
-    let client = shared_client().await?;
-
-    let drive = client.object(drive_path)?.drive().await?;
-    match removal {
-        Removal::PowerOff => drive.power_off(HashMap::new()).await?,
-        Removal::Eject => drive.eject(HashMap::new()).await?,
-    }
-
-    Ok(())
+pub async fn remove_drive(drive_path: &str, removal: Removal) -> Result<(), Error> {
+    let drive = object(drive_path).await?.drive().await?;
+    let method = match removal {
+        Removal::PowerOff => "PowerOff",
+        Removal::Eject => "Eject",
+    };
+    Ok(drive.inner().call(method, &(no_options(),)).await?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use udisks2::zbus::{names::InterfaceName, zvariant::Value};
+    use udisks2::zbus::{
+        message::Message,
+        names::{InterfaceName, OwnedErrorName},
+    };
+
+    // A wrong passphrase and a damaged filesystem have the same error name, `Failed`.
+    // Only the text tells the user what to do. The name must stay, because it tells that a device is busy.
+    #[test]
+    fn error_keeps_the_text_of_udisks() {
+        let error = |name: &str, text: Option<&str>| {
+            let name = OwnedErrorName::try_from(format!("org.freedesktop.UDisks2.Error.{name}"));
+            let message = Message::method("/", "Mount").unwrap().build(&()).unwrap();
+            let text = text.map(str::to_owned);
+            Error::from(zbus::Error::MethodError(name.unwrap(), text, message))
+        };
+        let failed = udisks2::Error::Failed.to_string();
+        let cases = [
+            (Some("Incorrect passphrase."), "Incorrect passphrase."),
+            (
+                Some("exit status 1:\nstderr: bad disk\n"),
+                "exit status 1: stderr: bad disk",
+            ),
+            (Some(" \n"), &failed),
+            (None, &failed),
+        ];
+        for (text, expected) in cases {
+            let error = error("Failed", text);
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(error.cause, udisks2::Error::Failed);
+        }
+        let busy = error("DeviceBusy", Some("target is busy"));
+        assert_eq!(busy.cause, udisks2::Error::DeviceBusy);
+    }
 
     fn luks_block(encryption: Encryption) -> Block {
         Block {
