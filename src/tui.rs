@@ -39,6 +39,12 @@ struct Mount {
     passphrase: Option<String>,
 }
 
+struct Ejection {
+    drive_path: String,
+    removal: drives::Removal,
+    mounted: Vec<drives::Block>,
+}
+
 impl Mount {
     fn needs_passphrase(&self) -> bool {
         self.passphrase.is_none() && matches!(self.block.encryption, drives::Encryption::Locked)
@@ -190,6 +196,49 @@ impl Tui {
         self.start_in_order("Unmounting...", operations.collect());
     }
 
+    fn ejection(&self, selected: &drives::Block) -> Result<Ejection, String> {
+        let drive = self
+            .drv
+            .iter()
+            .find(|drive| drive.object_path == selected.drive_path);
+        let Some((drive, removal)) = drive.and_then(|drive| Some((drive, drive.removal?))) else {
+            return Err(format!("{} cannot be ejected", selected.dev));
+        };
+        if drive.blocks.iter().any(|block| block.holds_root) {
+            return Err(format!(
+                "the drive of {} has the root filesystem",
+                selected.dev
+            ));
+        }
+        let mounted = drive.blocks.iter().filter(|block| block.can_unmount());
+        Ok(Ejection {
+            drive_path: drive.object_path.clone(),
+            removal,
+            mounted: mounted.cloned().collect(),
+        })
+    }
+
+    fn eject_selected(&mut self, selected: &drives::Block) {
+        let ejection = match self.ejection(selected) {
+            Ok(ejection) => ejection,
+            Err(error) => {
+                self.last_status = format!("Error: {error}");
+                return;
+            }
+        };
+        let selected_dev = selected.dev.clone();
+        let unmount = |block: drives::Block| {
+            (block.clone(), async move {
+                drives::unmount_everywhere(&block).await
+            })
+        };
+        let unmounts = ejection.mounted.into_iter().map(unmount).collect();
+        self.start("Ejecting...", async move {
+            let removal = drives::remove_drive(&ejection.drive_path, ejection.removal);
+            unmount_and_remove(&selected_dev, unmounts, removal).await
+        });
+    }
+
     pub async fn finish_operation(&mut self) {
         if let Some(operation) = self.operation.take_if(|operation| operation.is_finished()) {
             match operation.await {
@@ -264,7 +313,7 @@ impl Tui {
             }
             KeyCode::Char('e') => {
                 if let Some(b) = self.selected.clone() {
-                    self.start("Ejecting...", async move { drives::eject(&b).await });
+                    self.eject_selected(&b);
                 }
                 InputResult::None
             }
@@ -433,6 +482,15 @@ async fn run_in_order(
     } else {
         Err(errors.join("; "))
     }
+}
+
+async fn unmount_and_remove(
+    selected_dev: &str,
+    unmounts: Vec<(drives::Block, impl Future<Output = udisks2::Result<()>>)>,
+    removal: impl Future<Output = udisks2::Result<()>>,
+) -> Result<(), String> {
+    run_in_order(selected_dev, unmounts).await?;
+    removal.await.map_err(|error| error.to_string())
 }
 
 async fn error_text(
@@ -606,6 +664,7 @@ mod tests {
             drv: vec![drives::Drive {
                 object_path: "/drive".to_owned(),
                 model: String::new(),
+                removal: None,
                 blocks: vec![drives::Block {
                     object_path: String::new(),
                     drive_path: "/drive".to_owned(),
@@ -716,6 +775,7 @@ mod tests {
         drives::Drive {
             object_path: String::new(),
             model: String::new(),
+            removal: None,
             blocks,
         }
     }
@@ -724,6 +784,7 @@ mod tests {
         drives::Drive {
             object_path: object_path.to_owned(),
             model: model.to_owned(),
+            removal: None,
             blocks: vec![drives::Block {
                 drive_path: object_path.to_owned(),
                 ..udisks_block(dev, None)
@@ -1516,6 +1577,136 @@ mod tests {
                 format!("Error: nothing to {action} on /dev/mmtui_test")
             );
         }
+    }
+
+    fn tui_with_drive(removal: Option<drives::Removal>, partitions: Vec<drives::Block>) -> Tui {
+        let mut tui = tui_with_disk(partitions);
+        tui.drv[0].object_path = "/stick".to_owned();
+        tui.drv[0].removal = removal;
+        for block in &mut tui.drv[0].blocks {
+            block.drive_path = "/stick".to_owned();
+        }
+        let of_other_drive = drives::Block {
+            drive_path: "/other".to_owned(),
+            ..partition(9, drives::Filesystem::Mounted)
+        };
+        let other_drive = drives::Drive {
+            object_path: "/other".to_owned(),
+            ..drive(vec![of_other_drive])
+        };
+        tui.drv.insert(0, other_drive);
+        draw(&mut tui);
+        tui
+    }
+
+    // The user pulls the full stick, not one partition. So each row of the stick must give the same result:
+    // all of its mounted and open partitions, also those that the table hides, and nothing of other drives.
+    #[test]
+    fn eject_of_any_row_is_for_all_mounted_partitions_of_its_drive() {
+        use drives::Filesystem::{Missing, Mounted, NotMounted};
+        let open_luks = drives::Block {
+            encryption: drives::Encryption::Unlocked(drives::Cleartext {
+                object_path: "/cleartext".to_owned(),
+                devices: Vec::new(),
+            }),
+            ..partition(4, NotMounted)
+        };
+        let tui = tui_with_drive(
+            Some(drives::Removal::PowerOff),
+            vec![
+                partition(1, Mounted),
+                partition(2, NotMounted),
+                ignored(partition(3, Mounted)),
+                open_luks,
+                partition(5, Missing),
+                locked_partition(6),
+            ],
+        );
+        for row in &tui.drv[1].blocks {
+            let ejection = tui.ejection(row).expect("refused");
+            assert_eq!(ejection.drive_path, "/stick");
+            assert_eq!(ejection.removal, drives::Removal::PowerOff);
+            let mounted: Vec<&str> = ejection.mounted.iter().map(|b| b.dev.as_str()).collect();
+            assert_eq!(
+                mounted,
+                ["/dev/mmtui_test1", "/dev/mmtui_test3", "/dev/mmtui_test4"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn eject_key_starts_when_drive_supports_it() {
+        for removal in [drives::Removal::PowerOff, drives::Removal::Eject] {
+            let mut tui = tui_with_drive(Some(removal), Vec::new());
+            press(&mut tui, KeyCode::Char('e'));
+            assert!(tui.operation.is_some());
+            assert_eq!(tui.last_status, "Ejecting...");
+        }
+    }
+
+    // udisks refuses an internal disk only after the unmount, and then /home or /boot is gone for nothing.
+    #[test]
+    fn eject_of_drive_without_support_unmounts_nothing() {
+        let mounted = partition(1, drives::Filesystem::Mounted);
+        let mut tui = tui_with_drive(None, vec![mounted]);
+        press(&mut tui, KeyCode::Char('e'));
+        assert!(tui.operation.is_none());
+        assert_eq!(tui.last_status, "Error: /dev/mmtui_test cannot be ejected");
+    }
+
+    // A system can run from a USB stick, which supports PowerOff.
+    // The root can be in a hidden partition, and the unmount of /boot before the error also does damage.
+    #[test]
+    fn eject_of_drive_with_root_filesystem_unmounts_nothing() {
+        let boot = partition(1, drives::Filesystem::Mounted);
+        let root = ignored(drives::Block {
+            holds_root: true,
+            ..partition(2, drives::Filesystem::Missing)
+        });
+        let mut tui = tui_with_drive(Some(drives::Removal::PowerOff), vec![boot, root]);
+        for dev in ["/dev/mmtui_test", "/dev/mmtui_test1"] {
+            assert_eq!(selected(&tui).dev, dev);
+            press(&mut tui, KeyCode::Char('e'));
+            assert!(tui.operation.is_none());
+            assert_eq!(
+                tui.last_status,
+                format!("Error: the drive of {dev} has the root filesystem")
+            );
+            press(&mut tui, KeyCode::Down);
+            draw(&mut tui);
+        }
+    }
+
+    // A drive without power loses the data that a busy partition did not write.
+    // The drive must stay on, and the user must see which partition is the problem.
+    #[tokio::test]
+    async fn drive_is_removed_only_after_all_unmounts() {
+        use udisks2::Error::{Failed, NotAuthorized};
+        let result = |unmounts: [udisks2::Result<()>; 2], removal: udisks2::Result<()>| async {
+            let mut is_removed = false;
+            let unmounts = (1..)
+                .zip(unmounts)
+                .map(|(number, result)| {
+                    let block = partition(number, drives::Filesystem::Mounted);
+                    (block, std::future::ready(result))
+                })
+                .collect();
+            let removal = async {
+                is_removed = true;
+                removal
+            };
+            let result = unmount_and_remove("/dev/mmtui_test", unmounts, removal).await;
+            (result, is_removed)
+        };
+        assert_eq!(result([Ok(()), Ok(())], Ok(())).await, (Ok(()), true));
+        assert_eq!(
+            result([Err(Failed), Ok(())], Ok(())).await,
+            (Err(format!("/dev/mmtui_test1: {Failed}")), false)
+        );
+        assert_eq!(
+            result([Ok(()), Ok(())], Err(NotAuthorized)).await,
+            (Err(NotAuthorized.to_string()), true)
+        );
     }
 
     // One bad partition must not stop the others, and the user must see each error with its device.

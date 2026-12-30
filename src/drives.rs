@@ -97,10 +97,17 @@ impl Block {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Removal {
+    PowerOff,
+    Eject,
+}
+
 #[derive(Debug, Clone)]
 pub struct Drive {
     pub object_path: String,
     pub model: String,
+    pub removal: Option<Removal>,
     pub blocks: Vec<Block>,
 }
 
@@ -189,10 +196,22 @@ fn is_ignored(objects: &ManagedObjects, interfaces: &Interfaces, config: &Config
     has_ignored_type || has_only_ignored_paths
 }
 
+fn removal_of(interfaces: &Interfaces) -> Option<Removal> {
+    let supports = |name| property(interfaces, DRIVE, name).unwrap_or(false);
+    if supports("CanPowerOff") {
+        Some(Removal::PowerOff)
+    } else if supports("Ejectable") {
+        Some(Removal::Eject)
+    } else {
+        None
+    }
+}
+
 fn drive_from(path: &OwnedObjectPath, interfaces: &Interfaces) -> Option<Drive> {
     Some(Drive {
         object_path: path.to_string(),
         model: property(interfaces, DRIVE, "Model")?,
+        removal: removal_of(interfaces),
         blocks: Vec::new(),
     })
 }
@@ -288,6 +307,7 @@ fn drives_from_objects(
             drives.push(Drive {
                 object_path: block.drive_path.clone(),
                 model: String::new(),
+                removal: None,
                 blocks: vec![block],
             });
         }
@@ -332,6 +352,7 @@ fn merge_mounts(mut drives: Vec<Drive>, mounts: Vec<mountpoints::MountPoint>) ->
     let mut fstab = Drive {
         object_path: "fstab".to_owned(),
         model: String::new(),
+        removal: None,
         blocks: Vec::new(),
     };
 
@@ -489,15 +510,14 @@ pub async fn mount_points(block: &Block) -> udisks2::Result<Vec<String>> {
     Ok(mount_points.iter().map(|path| device_name(path)).collect())
 }
 
-pub async fn eject(block: &Block) -> udisks2::Result<()> {
+pub async fn remove_drive(drive_path: &str, removal: Removal) -> udisks2::Result<()> {
     let client = shared_client().await?;
 
-    client
-        .object(block.drive_path.clone())?
-        .drive()
-        .await?
-        .eject(HashMap::new())
-        .await?;
+    let drive = client.object(drive_path)?.drive().await?;
+    match removal {
+        Removal::PowerOff => drive.power_off(HashMap::new()).await?,
+        Removal::Eject => drive.eject(HashMap::new()).await?,
+    }
 
     Ok(())
 }
@@ -555,6 +575,7 @@ mod tests {
         Drive {
             object_path: "/org/freedesktop/UDisks2/drives/disk".to_owned(),
             model: String::new(),
+            removal: None,
             blocks: vec![Block {
                 dev: dev.to_owned(),
                 fstype: "btrfs".to_owned(),
@@ -819,6 +840,28 @@ mod tests {
         assert_eq!(block.fstype, "ext4");
         assert_eq!(block.size, "1024 B");
         assert!(matches!(block.encryption, Encryption::Unencrypted));
+    }
+
+    // Only PowerOff makes a USB drive safe to pull, so it goes first. A card reader or a CD drive can
+    // support only Eject. An internal disk supports nothing, and `e` must know this before it unmounts.
+    #[test]
+    fn scan_tells_how_a_drive_can_be_removed() {
+        let cases = [
+            ((true, true), Some(Removal::PowerOff)),
+            ((true, false), Some(Removal::PowerOff)),
+            ((false, true), Some(Removal::Eject)),
+            ((false, false), None),
+        ];
+        for ((can_power_off, ejectable), expected) in cases {
+            let properties = [
+                ("Model", value("SanDisk 3.2Gen1")),
+                ("CanPowerOff", value(can_power_off)),
+                ("Ejectable", value(ejectable)),
+            ];
+            let drives = scan(vec![(DISK, interfaces(DRIVE, properties))]);
+            assert_eq!(drives[0].removal, expected);
+        }
+        assert_eq!(scan(vec![(DISK, drive_object("old"))])[0].removal, None);
     }
 
     // udisks shows the cleartext device of an unlocked LUKS partition as a second block.
