@@ -306,8 +306,7 @@ impl Tui {
         [model_and_usage.join("   "), mount.unwrap_or_default()]
             .into_iter()
             .filter(|text| !text.is_empty())
-            // A label can contain an escape sequence, and ratatui sends it to the terminal.
-            .map(|text| Line::from(text.replace(char::is_control, "\u{FFFD}")))
+            .map(Line::from)
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
@@ -409,6 +408,12 @@ impl Tui {
         }
         if self.help_open {
             draw_help(frame);
+        }
+
+        // A label can contain an escape sequence, and ratatui sends it to the terminal.
+        for cell in &mut frame.buffer_mut().content {
+            let symbol = cell.symbol().replace(char::is_control, "\u{FFFD}");
+            cell.set_symbol(&symbol);
         }
     }
 }
@@ -939,6 +944,56 @@ mod tests {
             vec![udisks_block("/dev/sdc1", Some("/mnt/a\u{1b}[2Jb\tc"))],
         );
         assert_eq!(details(&mut tui), ["/mnt/a\u{FFFD}[2Jb\u{FFFD}c"]);
+    }
+
+    // The label of a stick comes from outside, and an error message can contain a name or a path.
+    // An escape sequence in any text can change the full screen, so a clean table alone is not sufficient.
+    #[test]
+    fn no_text_sends_control_characters_to_the_terminal() {
+        let text = || "a\u{1b}[2Jb\u{9b}c\td".to_owned();
+        let check = |tui: &mut Tui, places: &str| {
+            let screen = draw(tui);
+            let shown = screen.matches("a\u{FFFD}[2Jb\u{FFFD}c\u{FFFD}d").count();
+            assert_eq!(shown, places.split(", ").count(), "{places}: {screen:?}");
+            let has_control_character = screen.lines().any(|line| line.contains(char::is_control));
+            assert!(!has_control_character, "{places}: {screen:?}");
+        };
+        let block = drives::Block {
+            label: text(),
+            fstype: text(),
+            ..udisks_block(&text(), Some(&text()))
+        };
+        let mut tui = Tui {
+            drv: vec![drive(vec![block.clone()])],
+            last_status: text(),
+            ..Tui::default()
+        };
+        check(&mut tui, "device, label, type, path, details, status");
+        tui.scan_error = Some(text());
+        check(&mut tui, "device, label, type, path, details, scan error");
+        tui.passphrase_prompt = Some(PassphrasePrompt {
+            block,
+            passphrase: String::new(),
+            other_mounts: Vec::new(),
+        });
+        check(
+            &mut tui,
+            "device, label, type, path, details, scan error, prompt",
+        );
+    }
+
+    // The file manager needs the real path. A path with a replacement character does not exist.
+    #[test]
+    fn cd_path_keeps_control_characters() {
+        let mut tui = Tui::default();
+        show(
+            &mut tui,
+            vec![udisks_block("/dev/sdc1", Some("/mnt/a\u{1b}b"))],
+        );
+        let result = tui.input(KeyCode::Right.into());
+        assert!(
+            matches!(result, InputResult::QuitChangeDirectory(path) if path == "/mnt/a\u{1b}b")
+        );
     }
 
     // The details need only two lines. In a small terminal each line more is one device less in the table.
