@@ -709,6 +709,7 @@ mod tests {
                 object_path: "/drive".to_owned(),
                 model: String::new(),
                 removal: None,
+                removable: false,
                 blocks: vec![drives::Block {
                     object_path: String::new(),
                     drive_path: "/drive".to_owned(),
@@ -820,6 +821,7 @@ mod tests {
             object_path: String::new(),
             model: String::new(),
             removal: None,
+            removable: false,
             blocks,
         }
     }
@@ -829,6 +831,7 @@ mod tests {
             object_path: object_path.to_owned(),
             model: model.to_owned(),
             removal: None,
+            removable: false,
             blocks: vec![drives::Block {
                 drive_path: object_path.to_owned(),
                 ..udisks_block(dev, None)

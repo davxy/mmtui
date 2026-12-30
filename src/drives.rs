@@ -146,6 +146,7 @@ pub struct Drive {
     pub object_path: String,
     pub model: String,
     pub removal: Option<Removal>,
+    pub removable: bool,
     pub blocks: Vec<Block>,
 }
 
@@ -250,6 +251,7 @@ fn drive_from(path: &OwnedObjectPath, interfaces: &Interfaces) -> Option<Drive> 
         object_path: path.to_string(),
         model: property(interfaces, DRIVE, "Model")?,
         removal: removal_of(interfaces),
+        removable: property(interfaces, DRIVE, "Removable").unwrap_or(false),
         blocks: Vec::new(),
     })
 }
@@ -346,6 +348,7 @@ fn drives_from_objects(
                 object_path: block.drive_path.clone(),
                 model: String::new(),
                 removal: None,
+                removable: false,
                 blocks: vec![block],
             });
         }
@@ -391,6 +394,7 @@ fn merge_mounts(mut drives: Vec<Drive>, mounts: Vec<mountpoints::MountPoint>) ->
         object_path: "fstab".to_owned(),
         model: String::new(),
         removal: None,
+        removable: false,
         blocks: Vec::new(),
     };
 
@@ -422,7 +426,7 @@ fn merge_mounts(mut drives: Vec<Drive>, mounts: Vec<mountpoints::MountPoint>) ->
     }
 
     drives.push(fstab);
-    drives.sort_by_cached_key(|b| b.object_path.clone());
+    drives.sort_by_cached_key(|b| (!b.removable, b.object_path.clone()));
     for i in &mut drives {
         i.blocks.sort_by_cached_key(|b| b.dev.clone());
     }
@@ -623,6 +627,7 @@ mod tests {
             object_path: "/org/freedesktop/UDisks2/drives/disk".to_owned(),
             model: String::new(),
             removal: None,
+            removable: false,
             blocks: vec![Block {
                 dev: dev.to_owned(),
                 fstype: "btrfs".to_owned(),
@@ -909,6 +914,48 @@ mod tests {
             assert_eq!(drives[0].removal, expected);
         }
         assert_eq!(scan(vec![(DISK, drive_object("old"))])[0].removal, None);
+    }
+
+    // The user opens mmtui for the stick, and the cursor starts on the first row.
+    // The partitions must stay with their disk, and a drive without the property is an internal disk.
+    #[test]
+    fn removable_drives_come_first() {
+        let drive_object = |removable: Option<bool>| {
+            let mut object = drive_object("disk");
+            let properties = object.get_mut(DRIVE).unwrap();
+            properties.extend(removable.map(|hint| ("Removable".to_owned(), value(hint))));
+            object
+        };
+        let drives = scan(vec![
+            ("/drives/a", drive_object(Some(false))),
+            ("/drives/b", drive_object(None)),
+            ("/drives/c", drive_object(Some(true))),
+            ("/drives/d", drive_object(Some(true))),
+            ("/blocks/a", block_object("/dev/nvme0n1", "/drives/a")),
+            ("/blocks/b", block_object("/dev/sda", "/drives/b")),
+            ("/blocks/c", block_object("/dev/sdc", "/drives/c")),
+            ("/blocks/c1", block_object("/dev/sdc1", "/drives/c")),
+            ("/blocks/d", block_object("/dev/sdb", "/drives/d")),
+            (LOOP0, block_object("/dev/loop0", "/")),
+        ]);
+        let drives = merge_mounts(drives, vec![mount_line("mega:", "/mnt/mega", true)]);
+        let rows: Vec<&str> = drives
+            .iter()
+            .flat_map(|drive| &drive.blocks)
+            .map(|block| block.dev.as_str())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "/dev/sdc",
+                "/dev/sdc1",
+                "/dev/sdb",
+                "/dev/loop0",
+                "/dev/nvme0n1",
+                "/dev/sda",
+                "mega:"
+            ]
+        );
     }
 
     // udisks shows the cleartext device of an unlocked LUKS partition as a second block.
