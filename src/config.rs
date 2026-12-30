@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::fs;
+use std::path::Path;
 use std::vec::Vec;
 use xdg::BaseDirectories;
 
@@ -43,7 +44,7 @@ impl Config {
     pub fn ignores_path(&self, path: &str) -> bool {
         self.path_ignore
             .iter()
-            .any(|ignore| path.starts_with(ignore))
+            .any(|ignore| Path::new(path).starts_with(ignore))
     }
 
     fn load() -> Option<Self> {
@@ -75,6 +76,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An ignored device is not in the table, so a path that only starts with the same text must not match.
+    // The user cannot see why /tmpfiles is missing when the list has only /tmp.
+    #[test]
+    fn ignored_path_matches_itself_and_all_paths_below() {
+        let config = Config {
+            path_ignore: vec!["/tmp".to_owned(), "/mnt/a/".to_owned()],
+            ..Config::default()
+        };
+        for path in ["/tmp", "/tmp/usb", "/mnt/a", "/mnt/a/b/c"] {
+            assert!(config.ignores_path(path), "{path}");
+        }
+        for path in [
+            "/tmpfiles",
+            "/tmpfiles/usb",
+            "/mnt/abc",
+            "/mnt",
+            "/",
+            "/home/tmp",
+        ] {
+            assert!(!config.ignores_path(path), "{path}");
+        }
+    }
 
     // A user writes only the option to change. If the file then fails to load, all of
     // the user's options are lost. An omitted option must keep its built-in list.

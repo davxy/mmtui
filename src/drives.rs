@@ -21,11 +21,32 @@ use udisks2::zbus::{
 pub struct Error {
     pub cause: udisks2::Error,
     pub text: Option<String>,
+    pub unlock_failed: bool,
+}
+
+impl Error {
+    fn of_unlock(error: zbus::Error) -> Self {
+        let error = Self::from(error);
+        let is_authorized = !matches!(
+            error.cause,
+            udisks2::Error::NotAuthorized
+                | udisks2::Error::NotAuthorizedCanObtain
+                | udisks2::Error::NotAuthorizedDismissed
+        );
+        Self {
+            unlock_failed: is_authorized,
+            ..error
+        }
+    }
 }
 
 impl From<udisks2::Error> for Error {
     fn from(cause: udisks2::Error) -> Self {
-        Self { cause, text: None }
+        Self {
+            cause,
+            text: None,
+            unlock_failed: false,
+        }
     }
 }
 
@@ -39,6 +60,7 @@ impl From<zbus::Error> for Error {
         Self {
             text: Some(text).filter(|text| !text.is_empty()),
             cause: error.into(),
+            unlock_failed: false,
         }
     }
 }
@@ -490,7 +512,8 @@ pub async fn unlock_and_mount(block: &Block, passphrase: &str) -> Result<String,
     let cleartext_path: OwnedObjectPath = encrypted
         .inner()
         .call("Unlock", &(passphrase, no_options()))
-        .await?;
+        .await
+        .map_err(Error::of_unlock)?;
     mount_filesystem(&cleartext_path).await
 }
 
@@ -549,16 +572,35 @@ mod tests {
         names::{InterfaceName, OwnedErrorName},
     };
 
+    fn method_error(name: &str, text: Option<&str>) -> zbus::Error {
+        let name = OwnedErrorName::try_from(format!("org.freedesktop.UDisks2.Error.{name}"));
+        let message = Message::method("/", "Mount").unwrap().build(&()).unwrap();
+        zbus::Error::MethodError(name.unwrap(), text.map(str::to_owned), message)
+    }
+
+    // The prompt opens again after a failed unlock. The text cannot tell this, because it can change
+    // between udisks versions. Without authorization, a new passphrase does not help the user.
+    #[test]
+    fn unlock_failed_except_without_authorization() {
+        for (name, expected) in [
+            ("Failed", true),
+            ("TimedOut", true),
+            ("NotAuthorized", false),
+            ("NotAuthorizedCanObtain", false),
+            ("NotAuthorizedDismissed", false),
+        ] {
+            let error = Error::of_unlock(method_error(name, Some("text")));
+            assert_eq!(error.unlock_failed, expected, "{name}");
+            assert_eq!(error.to_string(), "text");
+        }
+        assert!(!Error::from(method_error("Failed", None)).unlock_failed);
+    }
+
     // A wrong passphrase and a damaged filesystem have the same error name, `Failed`.
     // Only the text tells the user what to do. The name must stay, because it tells that a device is busy.
     #[test]
     fn error_keeps_the_text_of_udisks() {
-        let error = |name: &str, text: Option<&str>| {
-            let name = OwnedErrorName::try_from(format!("org.freedesktop.UDisks2.Error.{name}"));
-            let message = Message::method("/", "Mount").unwrap().build(&()).unwrap();
-            let text = text.map(str::to_owned);
-            Error::from(zbus::Error::MethodError(name.unwrap(), text, message))
-        };
+        let error = |name: &str, text: Option<&str>| Error::from(method_error(name, text));
         let failed = udisks2::Error::Failed.to_string();
         let cases = [
             (Some("Incorrect passphrase."), "Incorrect passphrase."),

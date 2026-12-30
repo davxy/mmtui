@@ -4,6 +4,25 @@ TUI disk mount manager for TUI file managers for Linux
 
 ![](screencast.gif)
 
+# Keys
+
+| Key | Action |
+|---|---|
+| `j`, `↓` | Go down |
+| `k`, `↑` | Go up |
+| `l`, `o`, `→`, `Enter` | Quit and print the mount path, so that the file manager can change its directory. If the device is not mounted, mount it first |
+| `m` | Mount |
+| `u` | Unmount. This also locks a LUKS partition |
+| `e` | Unmount all partitions of the drive, then power it off. If the drive does not support this, eject it |
+| `q`, `Esc` | Quit |
+| `?` | Show the keys |
+
+On a disk, `m` and `u` apply to all of its partitions. mmtui does not unmount or eject the disk that has the root filesystem.
+
+After `e` powers off a drive, disconnect it and connect it again to use it.
+
+mmtui asks for the passphrase of a locked LUKS partition. If the unlock fails, it asks again. `Esc` cancels.
+
 # Dependencies
 
 - udisks2
@@ -61,7 +80,7 @@ All options are optional. An option that is not in the configuration file keeps 
     List of filesystem types to ignore. Any mount or device whose filesystem type matches an entry in this list will be excluded, also when the device is not mounted.
 
 * `path_ignore`
-    List of absolute paths to ignore. Any mount point or path matching an entry in this list will be excluded. A device with more than one mount point is excluded only if all of them match.
+    List of absolute paths to ignore. Any mount point or path matching an entry in this list will be excluded. An entry matches the path itself and all paths below it: `/tmp` matches `/tmp/usb`, but not `/tmpfiles`. A device with more than one mount point is excluded only if all of them match.
 
 An unmount of a full disk also unmounts its excluded partitions.
 

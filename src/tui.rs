@@ -7,7 +7,10 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Row, Table, TableState, Widget, Wrap},
     Frame,
 };
-use std::{fmt::Display, future::Future};
+use std::{
+    fmt::{self, Display, Formatter},
+    future::Future,
+};
 use tokio::task::JoinHandle;
 
 pub enum InputResult {
@@ -29,8 +32,20 @@ pub struct Tui {
 }
 
 struct Operation {
-    task: JoinHandle<Result<Option<String>, String>>,
+    task: JoinHandle<Result<Option<String>, Failure>>,
     change_directory: bool,
+}
+
+#[derive(Debug, Default)]
+struct Failure {
+    message: String,
+    locked: Vec<drives::Block>,
+}
+
+impl Display for Failure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
 }
 
 struct PassphrasePrompt {
@@ -104,7 +119,10 @@ impl Tui {
     ) {
         self.start_mount(progress, false, async move {
             let result = operation.await;
-            result.map(|()| None).map_err(|error| error.to_string())
+            result.map(|()| None).map_err(|error| Failure {
+                message: error.to_string(),
+                ..Failure::default()
+            })
         });
     }
 
@@ -112,7 +130,7 @@ impl Tui {
         &mut self,
         progress: &str,
         change_directory: bool,
-        operation: impl Future<Output = Result<Option<String>, String>> + Send + 'static,
+        operation: impl Future<Output = Result<Option<String>, Failure>> + Send + 'static,
     ) {
         progress.clone_into(&mut self.last_status);
         self.operation = Some(Operation {
@@ -156,11 +174,7 @@ impl Tui {
             self.last_status = format!("Error: nothing to mount on {}", selected.dev);
             return;
         }
-        let mounts = targets.into_iter().map(|block| Mount {
-            block,
-            passphrase: None,
-        });
-        self.mount(mounts.collect(), false);
+        self.mount(without_passphrase(targets), false);
     }
 
     fn mount(&mut self, mut mounts: Vec<Mount>, change_directory: bool) {
@@ -268,7 +282,13 @@ impl Tui {
                 Ok(Ok(Some(path))) if operation.change_directory => {
                     return InputResult::QuitChangeDirectory(path);
                 }
-                Ok(result) => self.set_status(result.map(|_| ())),
+                Ok(result) => {
+                    self.set_status(result.as_ref().map(|_| ()));
+                    let locked = result.err().unwrap_or_default().locked;
+                    if !locked.is_empty() {
+                        self.mount(without_passphrase(locked), operation.change_directory);
+                    }
+                }
                 Err(error) => self.last_status = format!("Error: {error}"),
             }
         }
@@ -351,11 +371,7 @@ impl Tui {
                     }
                     Some(_) if self.operation.is_some() => InputResult::None,
                     Some(block) if block.can_mount() => {
-                        let mount = Mount {
-                            block,
-                            passphrase: None,
-                        };
-                        self.mount(vec![mount], true);
+                        self.mount(without_passphrase(vec![block]), true);
                         InputResult::None
                     }
                     Some(_) => {
@@ -505,25 +521,42 @@ impl Tui {
     }
 }
 
+fn without_passphrase(blocks: Vec<drives::Block>) -> Vec<Mount> {
+    let mounts = blocks.into_iter().map(|block| Mount {
+        block,
+        passphrase: None,
+    });
+    mounts.collect()
+}
+
 async fn run_in_order<T>(
     selected_dev: &str,
     operations: Vec<(
         drives::Block,
         impl Future<Output = Result<T, drives::Error>>,
     )>,
-) -> Result<Vec<T>, String> {
+) -> Result<Vec<T>, Failure> {
     let mut results = Vec::new();
     let mut errors = Vec::new();
+    let mut locked = Vec::new();
     for (block, operation) in operations {
         match operation.await {
             Ok(result) => results.push(result),
-            Err(error) => errors.push(error_text(selected_dev, &block, error).await),
+            Err(error) => {
+                if error.unlock_failed {
+                    locked.push(block.clone());
+                }
+                errors.push(error_text(selected_dev, &block, error).await);
+            }
         }
     }
     if errors.is_empty() {
         Ok(results)
     } else {
-        Err(errors.join("; "))
+        Err(Failure {
+            message: errors.join("; "),
+            locked,
+        })
     }
 }
 
@@ -535,7 +568,9 @@ async fn unmount_and_remove(
     )>,
     removal: impl Future<Output = Result<(), drives::Error>>,
 ) -> Result<(), String> {
-    run_in_order(selected_dev, unmounts).await?;
+    run_in_order(selected_dev, unmounts)
+        .await
+        .map_err(|failure| failure.message)?;
     removal.await.map_err(|error| error.to_string())
 }
 
@@ -1448,6 +1483,7 @@ mod tests {
             let error = drives::Error {
                 cause: udisks2::Error::Failed,
                 text: Some(text.to_owned()),
+                unlock_failed: false,
             };
             assert_eq!(error_text(selected_dev, &block, error).await, expected);
         }
@@ -1788,7 +1824,12 @@ mod tests {
         let cases = [
             (true, path(), Some("/run/media/user/data"), "Mounting..."),
             (false, path(), None, "Ok"),
-            (true, Err("bad disk".to_owned()), None, "Error: bad disk"),
+            (
+                true,
+                Err(failure("bad disk", Vec::new())),
+                None,
+                "Error: bad disk",
+            ),
         ];
         for (change_directory, mount, expected_path, expected_status) in cases {
             let mut tui = Tui::default();
@@ -1802,7 +1843,81 @@ mod tests {
             assert_eq!(path.as_deref(), expected_path);
             assert_eq!(tui.last_status, expected_status);
             assert!(tui.operation.is_none());
+            assert!(tui.passphrase_prompt.is_none());
         }
+    }
+
+    fn failure(message: &str, locked: Vec<drives::Block>) -> Failure {
+        Failure {
+            message: message.to_owned(),
+            locked,
+        }
+    }
+
+    async fn tui_after_failed_unlock(locked: Vec<drives::Block>, change_directory: bool) -> Tui {
+        let mut tui = Tui::default();
+        let result = Err(failure("Error unlocking: Incorrect passphrase.", locked));
+        tui.start_mount("Unlocking...", change_directory, std::future::ready(result));
+        tokio::task::yield_now().await;
+        tui.finish_operation().await;
+        tui
+    }
+
+    // A typing error in a passphrase is frequent. The user must see it and must be able to type again at once,
+    // for the same device and with the same wish: `l` changes the directory and `m` does not.
+    #[tokio::test]
+    async fn failed_unlock_opens_prompt_again() {
+        for change_directory in [true, false] {
+            let mut tui =
+                tui_after_failed_unlock(vec![locked_partition(1)], change_directory).await;
+            assert_eq!(tui.last_status, "Error unlocking: Incorrect passphrase.");
+            enter_passphrase(&mut tui, "/dev/mmtui_test1", "secret");
+            assert_eq!(tui.last_status, "Unlocking...");
+            let operation = tui.operation.expect("no unlock");
+            assert_eq!(operation.change_directory, change_directory);
+        }
+    }
+
+    // On a full disk each partition that failed needs its own passphrase again.
+    // The user must be able to stop, also when the passphrase is lost.
+    #[tokio::test]
+    async fn each_failed_partition_asks_again_until_escape() {
+        let locked = || vec![locked_partition(1), locked_partition(2)];
+        let mut tui = tui_after_failed_unlock(locked(), false).await;
+        enter_passphrase(&mut tui, "/dev/mmtui_test1", "first");
+        enter_passphrase(&mut tui, "/dev/mmtui_test2", "second");
+        assert!(tui.operation.is_some());
+
+        let mut tui = tui_after_failed_unlock(locked(), false).await;
+        press(&mut tui, KeyCode::Esc);
+        assert!(tui.passphrase_prompt.is_none());
+        assert!(tui.operation.is_none());
+        assert_eq!(tui.last_status, "");
+    }
+
+    // A partition that is mounted now must not ask again. A partition that is open, but with
+    // a damaged filesystem, must not ask too, because its passphrase was correct.
+    #[tokio::test]
+    async fn only_failed_unlocks_need_a_new_passphrase() {
+        let error = |unlock_failed| drives::Error {
+            cause: udisks2::Error::Failed,
+            text: None,
+            unlock_failed,
+        };
+        let operations = (1..)
+            .zip([
+                Ok(()),
+                Err(error(true)),
+                Err(error(false)),
+                Err(error(true)),
+            ])
+            .map(|(number, result)| (locked_partition(number), std::future::ready(result)))
+            .collect();
+        let failure = run_in_order("/dev/mmtui_test", operations)
+            .await
+            .unwrap_err();
+        let locked: Vec<&str> = failure.locked.iter().map(|b| b.dev.as_str()).collect();
+        assert_eq!(locked, ["/dev/mmtui_test2", "/dev/mmtui_test4"]);
     }
 
     // The user pulls the full stick, not one partition. So each row of the stick must give the same result:
@@ -1935,20 +2050,24 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let run = async |selected_dev, operations| {
+            let result = run_in_order(selected_dev, operations).await;
+            result.map_err(|failure| failure.message)
+        };
         let results = [Err(Failed), Ok(()), Err(NotAuthorized)];
         assert_eq!(
-            run_in_order("/dev/mmtui_test", operations(results)).await,
+            run("/dev/mmtui_test", operations(results)).await,
             Err(format!(
                 "/dev/mmtui_test1: {Failed}; /dev/mmtui_test3: {NotAuthorized}"
             ))
         );
         assert_eq!(
-            run_in_order("/dev/mmtui_test", operations([Ok(()), Ok(()), Ok(())])).await,
+            run("/dev/mmtui_test", operations([Ok(()), Ok(()), Ok(())])).await,
             Ok(vec![(), (), ()])
         );
         let selected_partition = vec![(block(1), std::future::ready(Err::<(), _>(Failed.into())))];
         assert_eq!(
-            run_in_order("/dev/mmtui_test1", selected_partition).await,
+            run("/dev/mmtui_test1", selected_partition).await,
             Err(Failed.to_string())
         );
     }
