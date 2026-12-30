@@ -421,7 +421,7 @@ fn add_usage(
     }
 }
 
-pub async fn mount(block: &Block) -> udisks2::Result<()> {
+pub async fn mount(block: &Block) -> udisks2::Result<String> {
     let client = shared_client().await?;
 
     client
@@ -429,12 +429,10 @@ pub async fn mount(block: &Block) -> udisks2::Result<()> {
         .filesystem()
         .await?
         .mount(HashMap::new())
-        .await?;
-
-    Ok(())
+        .await
 }
 
-pub async fn unlock_and_mount(block: &Block, passphrase: &str) -> udisks2::Result<()> {
+pub async fn unlock_and_mount(block: &Block, passphrase: &str) -> udisks2::Result<String> {
     let client = shared_client().await?;
 
     let cleartext_path = client
@@ -448,9 +446,7 @@ pub async fn unlock_and_mount(block: &Block, passphrase: &str) -> udisks2::Resul
         .filesystem()
         .await?
         .mount(HashMap::new())
-        .await?;
-
-    Ok(())
+        .await
 }
 
 pub async fn unmount(block: &Block) -> udisks2::Result<()> {

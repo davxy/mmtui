@@ -53,7 +53,10 @@ async fn main() -> udisks2::Result<()> {
     let mut tui = Tui::default();
     loop {
         tui.update(&*state.lock().await);
-        tui.finish_operation().await;
+        if let InputResult::QuitChangeDirectory(path) = tui.finish_operation().await {
+            output_change_path = path;
+            break;
+        }
         terminal
             .draw(|f| tui.draw(f))
             .expect("failed to draw frame");

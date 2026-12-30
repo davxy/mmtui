@@ -25,13 +25,19 @@ pub struct Tui {
     scan_error: Option<String>,
     passphrase_prompt: Option<PassphrasePrompt>,
     help_open: bool,
-    operation: Option<JoinHandle<Result<(), String>>>,
+    operation: Option<Operation>,
+}
+
+struct Operation {
+    task: JoinHandle<Result<Option<String>, String>>,
+    change_directory: bool,
 }
 
 struct PassphrasePrompt {
     block: drives::Block,
     passphrase: String,
     other_mounts: Vec<Mount>,
+    change_directory: bool,
 }
 
 struct Mount {
@@ -50,7 +56,7 @@ impl Mount {
         self.passphrase.is_none() && matches!(self.block.encryption, drives::Encryption::Locked)
     }
 
-    async fn run(self) -> udisks2::Result<()> {
+    async fn run(self) -> udisks2::Result<String> {
         match self.passphrase {
             Some(passphrase) => drives::unlock_and_mount(&self.block, &passphrase).await,
             None => drives::mount(&self.block).await,
@@ -95,25 +101,28 @@ impl Tui {
         progress: &str,
         operation: impl Future<Output = Result<(), E>> + Send + 'static,
     ) {
-        progress.clone_into(&mut self.last_status);
-        self.operation = Some(tokio::spawn(async move {
-            operation.await.map_err(|error| error.to_string())
-        }));
+        self.start_mount(progress, false, async move {
+            let result = operation.await;
+            result.map(|()| None).map_err(|error| error.to_string())
+        });
     }
 
-    fn start_in_order(
+    fn start_mount(
         &mut self,
         progress: &str,
-        operations: Vec<(
-            drives::Block,
-            impl Future<Output = udisks2::Result<()>> + Send + 'static,
-        )>,
+        change_directory: bool,
+        operation: impl Future<Output = Result<Option<String>, String>> + Send + 'static,
     ) {
-        let selected = self.selected.as_ref();
-        let selected_dev = selected.map(|block| block.dev.clone()).unwrap_or_default();
-        self.start(progress, async move {
-            run_in_order(&selected_dev, operations).await
+        progress.clone_into(&mut self.last_status);
+        self.operation = Some(Operation {
+            task: tokio::spawn(operation),
+            change_directory,
         });
+    }
+
+    fn selected_dev(&self) -> String {
+        let selected = self.selected.as_ref();
+        selected.map(|block| block.dev.clone()).unwrap_or_default()
     }
 
     fn targets(
@@ -150,15 +159,16 @@ impl Tui {
             block,
             passphrase: None,
         });
-        self.mount(mounts.collect());
+        self.mount(mounts.collect(), false);
     }
 
-    fn mount(&mut self, mut mounts: Vec<Mount>) {
+    fn mount(&mut self, mut mounts: Vec<Mount>, change_directory: bool) {
         if let Some(index) = mounts.iter().position(Mount::needs_passphrase) {
             self.passphrase_prompt = Some(PassphrasePrompt {
                 block: mounts.remove(index).block,
                 passphrase: String::new(),
                 other_mounts: mounts,
+                change_directory,
             });
             return;
         }
@@ -169,8 +179,13 @@ impl Tui {
         };
         let operations = mounts
             .into_iter()
-            .map(|mount| (mount.block.clone(), mount.run()));
-        self.start_in_order(progress, operations.collect());
+            .map(|mount| (mount.block.clone(), mount.run()))
+            .collect();
+        let selected_dev = self.selected_dev();
+        self.start_mount(progress, change_directory, async move {
+            let paths = run_in_order(&selected_dev, operations).await?;
+            Ok(paths.into_iter().next())
+        });
     }
 
     fn unmount_selected(&mut self, selected: &drives::Block) {
@@ -193,7 +208,11 @@ impl Tui {
                 }
             })
         });
-        self.start_in_order("Unmounting...", operations.collect());
+        let operations = operations.collect();
+        let selected_dev = selected.dev.clone();
+        self.start("Unmounting...", async move {
+            run_in_order(&selected_dev, operations).await.map(|_| ())
+        });
     }
 
     fn ejection(&self, selected: &drives::Block) -> Result<Ejection, String> {
@@ -239,13 +258,20 @@ impl Tui {
         });
     }
 
-    pub async fn finish_operation(&mut self) {
-        if let Some(operation) = self.operation.take_if(|operation| operation.is_finished()) {
-            match operation.await {
-                Ok(result) => self.set_status(result),
+    pub async fn finish_operation(&mut self) -> InputResult {
+        let finished = self
+            .operation
+            .take_if(|operation| operation.task.is_finished());
+        if let Some(operation) = finished {
+            match operation.task.await {
+                Ok(Ok(Some(path))) if operation.change_directory => {
+                    return InputResult::QuitChangeDirectory(path);
+                }
+                Ok(result) => self.set_status(result.map(|_| ())),
                 Err(error) => self.last_status = format!("Error: {error}"),
             }
         }
+        InputResult::None
     }
 
     pub fn input(&mut self, key: KeyEvent) -> InputResult {
@@ -270,7 +296,7 @@ impl Tui {
                             block: prompt.block,
                             passphrase: Some(prompt.passphrase),
                         });
-                        self.mount(mounts);
+                        self.mount(mounts, prompt.change_directory);
                     }
                 }
                 _ => {}
@@ -317,16 +343,27 @@ impl Tui {
                 }
                 InputResult::None
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'o') => match &self.selected {
-                Some(s) if s.mounted => {
-                    InputResult::QuitChangeDirectory(s.mount.clone().unwrap_or_default())
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'o') => {
+                match self.selected.clone() {
+                    Some(s) if s.mounted => {
+                        InputResult::QuitChangeDirectory(s.mount.unwrap_or_default())
+                    }
+                    Some(_) if self.operation.is_some() => InputResult::None,
+                    Some(block) if block.can_mount() => {
+                        let mount = Mount {
+                            block,
+                            passphrase: None,
+                        };
+                        self.mount(vec![mount], true);
+                        InputResult::None
+                    }
+                    Some(_) => {
+                        self.last_status = String::from("Error: not mounted");
+                        InputResult::None
+                    }
+                    None => InputResult::Quit,
                 }
-                Some(_) => {
-                    self.last_status = String::from("Error: not mounted");
-                    InputResult::None
-                }
-                None => InputResult::Quit,
-            },
+            }
             KeyCode::Char('?') => {
                 self.help_open = true;
                 InputResult::None
@@ -467,18 +504,20 @@ impl Tui {
     }
 }
 
-async fn run_in_order(
+async fn run_in_order<T>(
     selected_dev: &str,
-    operations: Vec<(drives::Block, impl Future<Output = udisks2::Result<()>>)>,
-) -> Result<(), String> {
+    operations: Vec<(drives::Block, impl Future<Output = udisks2::Result<T>>)>,
+) -> Result<Vec<T>, String> {
+    let mut results = Vec::new();
     let mut errors = Vec::new();
     for (block, operation) in operations {
-        if let Err(error) = operation.await {
-            errors.push(error_text(selected_dev, &block, error).await);
+        match operation.await {
+            Ok(result) => results.push(result),
+            Err(error) => errors.push(error_text(selected_dev, &block, error).await),
         }
     }
     if errors.is_empty() {
-        Ok(())
+        Ok(results)
     } else {
         Err(errors.join("; "))
     }
@@ -1036,6 +1075,7 @@ mod tests {
             block,
             passphrase: String::new(),
             other_mounts: Vec::new(),
+            change_directory: false,
         });
         check(
             &mut tui,
@@ -1599,6 +1639,112 @@ mod tests {
         tui
     }
 
+    const CD_KEYS: [KeyCode; 4] = [
+        KeyCode::Char('l'),
+        KeyCode::Char('o'),
+        KeyCode::Right,
+        KeyCode::Enter,
+    ];
+
+    fn tui_with_partition(partition: drives::Block) -> Tui {
+        let mut tui = tui_with_disk(vec![partition]);
+        press(&mut tui, KeyCode::Down);
+        draw(&mut tui);
+        assert_eq!(selected(&tui).dev, "/dev/mmtui_test1");
+        tui
+    }
+
+    // The user mounts a stick to go into it, so one key does both. `m` must still stay in mmtui.
+    #[tokio::test]
+    async fn cd_key_mounts_device_and_then_changes_directory() {
+        let keys = CD_KEYS.map(|key| (key, true));
+        for (key, change_directory) in keys.into_iter().chain([(KeyCode::Char('m'), false)]) {
+            let mut tui = tui_with_partition(partition(1, drives::Filesystem::NotMounted));
+            let result = press(&mut tui, key);
+            assert!(matches!(result, InputResult::None), "{key}");
+            assert_eq!(tui.last_status, "Mounting...", "{key}");
+            let operation = tui.operation.expect("no mount");
+            assert_eq!(operation.change_directory, change_directory, "{key}");
+        }
+    }
+
+    // The passphrase prompt is between the key and the mount. It must not lose the wish of the user.
+    #[tokio::test]
+    async fn cd_key_on_locked_device_asks_for_passphrase_first() {
+        for (key, change_directory) in [('l', true), ('m', false)] {
+            let mut tui = tui_with_partition(locked_partition(1));
+            press(&mut tui, KeyCode::Char(key));
+            enter_passphrase(&mut tui, "/dev/mmtui_test1", "secret");
+            assert_eq!(tui.last_status, "Unlocking...");
+            let operation = tui.operation.expect("no unlock");
+            assert_eq!(operation.change_directory, change_directory, "{key}");
+        }
+
+        let mut tui = tui_with_partition(locked_partition(1));
+        press(&mut tui, KeyCode::Char('l'));
+        press(&mut tui, KeyCode::Esc);
+        assert!(tui.passphrase_prompt.is_none());
+        assert!(tui.operation.is_none());
+    }
+
+    // A disk can have more than one partition, and swap has no directory. The user must see why nothing happens.
+    #[test]
+    fn cd_key_on_row_without_filesystem_shows_why() {
+        let mountable = || partition(1, drives::Filesystem::NotMounted);
+        let swap = || partition(1, drives::Filesystem::Missing);
+        for key in CD_KEYS {
+            for mut tui in [tui_with_disk(vec![mountable()]), tui_with_partition(swap())] {
+                assert!(matches!(press(&mut tui, key), InputResult::None));
+                assert!(tui.operation.is_none());
+                assert_eq!(tui.last_status, "Error: not mounted");
+            }
+        }
+    }
+
+    // A second operation would replace the first, and the user could miss its error. The progress must stay too.
+    // udisks can hang, so `q` must quit, and it must not change the directory.
+    #[tokio::test]
+    async fn cd_key_waits_for_running_operation_but_quit_works() {
+        let mut tui = tui_with_partition(partition(1, drives::Filesystem::NotMounted));
+        tui.start(
+            "Unmounting...",
+            std::future::pending::<udisks2::Result<()>>(),
+        );
+        press(&mut tui, KeyCode::Char('l'));
+        assert_eq!(tui.last_status, "Unmounting...");
+        let operation = tui.operation.as_ref().expect("operation is lost");
+        assert!(!operation.change_directory);
+
+        let mut tui = tui_with_partition(partition(1, drives::Filesystem::NotMounted));
+        press(&mut tui, KeyCode::Char('l'));
+        let result = press(&mut tui, KeyCode::Char('q'));
+        assert!(matches!(result, InputResult::Quit));
+    }
+
+    // Only a good mount for `l` may quit. After an error the user must see it, and after `m` the user stays.
+    #[tokio::test]
+    async fn only_good_mount_for_cd_quits_to_its_path() {
+        let path = || Ok(Some("/run/media/user/data".to_owned()));
+        let cases = [
+            (true, path(), Some("/run/media/user/data"), "Mounting..."),
+            (false, path(), None, "Ok"),
+            (true, Err("bad disk".to_owned()), None, "Error: bad disk"),
+        ];
+        for (change_directory, mount, expected_path, expected_status) in cases {
+            let mut tui = Tui::default();
+            tui.start_mount("Mounting...", change_directory, std::future::ready(mount));
+            assert!(matches!(tui.finish_operation().await, InputResult::None));
+            tokio::task::yield_now().await;
+            let path = match tui.finish_operation().await {
+                InputResult::QuitChangeDirectory(path) => Some(path),
+                _ => None,
+            };
+            assert_eq!(path.as_deref(), expected_path);
+            assert_eq!(tui.last_status, expected_status);
+            assert!(tui.operation.is_none());
+        }
+    }
+
     // The user pulls the full stick, not one partition. So each row of the stick must give the same result:
     // all of its mounted and open partitions, also those that the table hides, and nothing of other drives.
     #[test]
@@ -1730,9 +1876,9 @@ mod tests {
         );
         assert_eq!(
             run_in_order("/dev/mmtui_test", operations([Ok(()), Ok(()), Ok(())])).await,
-            Ok(())
+            Ok(vec![(), (), ()])
         );
-        let selected_partition = vec![(block(1), std::future::ready(Err(Failed)))];
+        let selected_partition = vec![(block(1), std::future::ready(Err::<(), _>(Failed)))];
         assert_eq!(
             run_in_order("/dev/mmtui_test1", selected_partition).await,
             Err(Failed.to_string())
