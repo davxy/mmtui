@@ -135,7 +135,7 @@ impl Tui {
     }
 
     fn mount_selected(&mut self, selected: &drives::Block) {
-        let targets = self.targets(selected, drives::Block::can_mount);
+        let targets = self.targets(selected, |block| block.can_mount() && !block.ignored);
         if targets.is_empty() {
             self.last_status = format!("Error: nothing to mount on {}", selected.dev);
             return;
@@ -317,7 +317,6 @@ impl Tui {
             .split(frame.area());
 
         let block = Block::bordered()
-            .title(Line::styled("Mount", Color::White))
             .title_bottom(Line::from(vec!["?".yellow().bold(), " help".white()]))
             .title_alignment(Alignment::Center)
             .padding(Padding::symmetric(1, 1))
@@ -325,7 +324,12 @@ impl Tui {
             .border_style(Color::Yellow);
         block.clone().render(layout[0], frame.buffer_mut());
 
-        let rows: Vec<drives::Block> = self.drv.iter().flat_map(|d| d.blocks.clone()).collect();
+        let rows: Vec<drives::Block> = self
+            .drv
+            .iter()
+            .flat_map(|d| d.blocks.clone())
+            .filter(|block| !block.ignored)
+            .collect();
 
         if let Some(row) = self
             .selected
@@ -985,6 +989,14 @@ mod tests {
         assert!(!screen.contains("unmount"), "{screen}");
     }
 
+    // A title that never changes tells the user nothing about the devices.
+    #[test]
+    fn top_border_has_no_text() {
+        let screen = draw(&mut Tui::default());
+        let border = screen.lines().next().unwrap();
+        assert_eq!(border, format!("╭{}╮", "─".repeat(78)));
+    }
+
     // The help is the only place that shows the keys. A key that is not there, or that the border cuts,
     // is a key that the user cannot find.
     #[test]
@@ -1303,6 +1315,65 @@ mod tests {
             assert_eq!(targets.len(), 1);
             assert_eq!(targets[0].dev, "/dev/mmtui_test1");
         }
+    }
+
+    fn ignored(block: drives::Block) -> drives::Block {
+        drives::Block {
+            ignored: true,
+            ..block
+        }
+    }
+
+    // The cursor starts on the first row, and `m`, `u` and `e` act on it.
+    // It must not start on a device that the user does not see.
+    #[test]
+    fn ignored_device_has_no_row_and_no_cursor() {
+        let mut tui = Tui::default();
+        let swap = ignored(udisks_block("/dev/mmtui_swap", None));
+        show(&mut tui, vec![swap, udisks_block("/dev/mmtui_data", None)]);
+        assert_eq!(selected(&tui).dev, "/dev/mmtui_data");
+        let screen = draw(&mut tui);
+        assert!(screen.contains("/dev/mmtui_data"), "{screen}");
+        assert!(!screen.contains("/dev/mmtui_swap"), "{screen}");
+    }
+
+    // The user ignores a partition because it is not interesting, so `m` on the disk must not mount it.
+    #[test]
+    fn mount_of_disk_leaves_ignored_partitions() {
+        let mut tui = tui_with_disk(vec![ignored(locked_partition(1))]);
+        press(&mut tui, KeyCode::Char('m'));
+        assert!(tui.passphrase_prompt.is_none());
+        assert_eq!(
+            tui.last_status,
+            "Error: nothing to mount on /dev/mmtui_test"
+        );
+    }
+
+    // After `u` on a disk the user pulls the stick. A hidden partition that is still mounted loses data.
+    #[tokio::test]
+    async fn unmount_of_disk_includes_ignored_partitions() {
+        let mounted = partition(1, drives::Filesystem::Mounted);
+        let mut tui = tui_with_disk(vec![ignored(mounted)]);
+        press(&mut tui, KeyCode::Char('u'));
+        assert_eq!(tui.last_status, "Unmounting...");
+        assert!(tui.operation.is_some());
+    }
+
+    // The type of the root filesystem can be in the ignore list. This must not remove the protection of its disk.
+    #[test]
+    fn unmount_of_disk_with_ignored_root_filesystem_does_nothing() {
+        let boot = partition(1, drives::Filesystem::Mounted);
+        let root = drives::Block {
+            holds_root: true,
+            ..partition(2, drives::Filesystem::Mounted)
+        };
+        let mut tui = tui_with_disk(vec![boot, ignored(root)]);
+        press(&mut tui, KeyCode::Char('u'));
+        assert!(tui.operation.is_none());
+        assert_eq!(
+            tui.last_status,
+            "Error: /dev/mmtui_test has the root filesystem"
+        );
     }
 
     // Each LUKS partition can have its own passphrase, and a passphrase must go only to its own partition.

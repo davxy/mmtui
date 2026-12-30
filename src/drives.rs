@@ -43,6 +43,7 @@ pub struct Usage {
     pub percent: String,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct Block {
     pub object_path: String,
@@ -59,6 +60,7 @@ pub struct Block {
     pub is_partitioned: bool,
     pub partition_table: Option<String>,
     pub holds_root: bool,
+    pub ignored: bool,
 }
 
 impl Block {
@@ -152,9 +154,16 @@ fn encryption_of(objects: &ManagedObjects, interfaces: &Interfaces) -> Option<En
     }))
 }
 
+fn cleartext_of<'a>(
+    objects: &'a ManagedObjects,
+    interfaces: &Interfaces,
+) -> Option<&'a Interfaces> {
+    let path: OwnedObjectPath = property(interfaces, ENCRYPTED, "CleartextDevice")?;
+    objects.get(&path)
+}
+
 fn filesystem_of(objects: &ManagedObjects, interfaces: &Interfaces) -> Filesystem {
-    let cleartext = property::<OwnedObjectPath>(interfaces, ENCRYPTED, "CleartextDevice")
-        .and_then(|path| objects.get(&path));
+    let cleartext = cleartext_of(objects, interfaces);
     match mount_points_of(cleartext.unwrap_or(interfaces)) {
         None => Filesystem::Missing,
         Some(mount_points) if mount_points.is_empty() => Filesystem::NotMounted,
@@ -165,6 +174,19 @@ fn filesystem_of(objects: &ManagedObjects, interfaces: &Interfaces) -> Filesyste
 fn mount_points_of(interfaces: &Interfaces) -> Option<Vec<String>> {
     let mount_points: Vec<Vec<u8>> = property(interfaces, FILESYSTEM, "MountPoints")?;
     Some(mount_points.iter().map(|path| device_name(path)).collect())
+}
+
+fn is_ignored(objects: &ManagedObjects, interfaces: &Interfaces, config: &Config) -> bool {
+    let cleartext = cleartext_of(objects, interfaces);
+    let has_ignored_type = [Some(interfaces), cleartext]
+        .into_iter()
+        .flatten()
+        .filter_map(|device| property::<String>(device, BLOCK, "IdType"))
+        .any(|fstype| config.ignores_fstype(&fstype));
+    let mount_points = mount_points_of(cleartext.unwrap_or(interfaces)).unwrap_or_default();
+    let has_only_ignored_paths =
+        !mount_points.is_empty() && mount_points.iter().all(|path| config.ignores_path(path));
+    has_ignored_type || has_only_ignored_paths
 }
 
 fn drive_from(path: &OwnedObjectPath, interfaces: &Interfaces) -> Option<Drive> {
@@ -184,6 +206,7 @@ fn block_from(
     objects: &ManagedObjects,
     path: &OwnedObjectPath,
     interfaces: &Interfaces,
+    config: &Config,
     size_text: impl Fn(u64) -> String,
 ) -> Option<Block> {
     let crypto_backing_device: OwnedObjectPath =
@@ -217,6 +240,7 @@ fn block_from(
         partition_table: property::<OwnedObjectPath>(interfaces, PARTITION, "Table")
             .map(|table| table.to_string()),
         holds_root: false,
+        ignored: is_ignored(objects, interfaces, config),
     })
 }
 
@@ -241,14 +265,18 @@ fn with_devices_below(dev: &str, sysfs: &Path) -> Vec<String> {
     devices
 }
 
-fn drives_from_objects(objects: &ManagedObjects, size_text: impl Fn(u64) -> String) -> Vec<Drive> {
+fn drives_from_objects(
+    objects: &ManagedObjects,
+    config: &Config,
+    size_text: impl Fn(u64) -> String,
+) -> Vec<Drive> {
     let mut drives: Vec<Drive> = objects
         .iter()
         .filter_map(|(path, interfaces)| drive_from(path, interfaces))
         .collect();
 
     for (path, interfaces) in objects {
-        let Some(block) = block_from(objects, path, interfaces, &size_text) else {
+        let Some(block) = block_from(objects, path, interfaces, config, &size_text) else {
             continue;
         };
         if let Some(drive) = drives
@@ -268,14 +296,14 @@ fn drives_from_objects(objects: &ManagedObjects, size_text: impl Fn(u64) -> Stri
     drives
 }
 
-pub async fn collect_drives_from_udisk() -> udisks2::Result<Vec<Drive>> {
+pub async fn collect_drives_from_udisk(config: &Config) -> udisks2::Result<Vec<Drive>> {
     let client = shared_client().await?;
     let objects = client
         .object_manager()
         .get_managed_objects()
         .await
         .unwrap_or_default();
-    let mut drives = drives_from_objects(&objects, |size| size_for_display(client, size));
+    let mut drives = drives_from_objects(&objects, config, |size| size_for_display(client, size));
     let root_devices = devices_below_root(&objects, Path::new("/sys/class/block"));
     for block in drives.iter_mut().flat_map(|drive| &mut drive.blocks) {
         block.holds_root = root_devices.contains(&block.dev);
@@ -292,7 +320,7 @@ pub async fn collect_all(
     space_reader: &mut SpaceReader,
 ) -> udisks2::Result<Vec<Drive>> {
     let client = shared_client().await?;
-    let drives = collect_drives_from_udisk().await?;
+    let drives = collect_drives_from_udisk(config).await?;
     let mounts = mountpoints::MountPoint::collect(config);
     let mut drives = merge_mounts(drives, mounts);
     let spaces = space_reader.read(mounted_paths(&drives)).await;
@@ -754,7 +782,17 @@ mod tests {
     }
 
     fn scan(objects: Vec<(&str, Interfaces)>) -> Vec<Drive> {
-        drives_from_objects(&managed(objects), |size| format!("{size} B"))
+        scan_with_config(objects, &Config::default())
+    }
+
+    fn scan_with_config(objects: Vec<(&str, Interfaces)>, config: &Config) -> Vec<Drive> {
+        drives_from_objects(&managed(objects), config, |size| format!("{size} B"))
+    }
+
+    fn with_type(mut object: Interfaces, fstype: &str) -> Interfaces {
+        let block = object.get_mut(BLOCK).unwrap();
+        block.insert("IdType".to_owned(), value(fstype.to_owned()));
+        object
     }
 
     // The scan builds all rows from one GetManagedObjects reply. Each column must come
@@ -891,6 +929,64 @@ mod tests {
             let drives = scan(objects);
             let block = block_of(&drives, "/dev/sdc2");
             assert_eq!((block.can_mount(), block.can_unmount()), expected, "{name}");
+        }
+    }
+
+    // The user ignores a type because its devices are only noise, for example the swap on zram.
+    // Such a device is never in /proc/self/mounts, so a filter of the mounts does not remove it.
+    // The user knows an open LUKS partition by the filesystem in it.
+    #[test]
+    fn device_with_ignored_type_is_ignored_also_when_it_is_not_mounted() {
+        let config = Config {
+            fstype_ignore: vec!["swap".to_owned()],
+            path_ignore: Vec::new(),
+        };
+        let partition = |fstype| with_type(partition_object("/dev/sdc2"), fstype);
+        let luks = || encrypted(partition("crypto_LUKS"), CLEARTEXT);
+        let cleartext = |fstype| Some(with_type(cleartext_object(PARTITION), fstype));
+        let cases = [
+            ("swap", partition("swap"), None, true),
+            ("other type", partition("ext4"), None, false),
+            ("swap in LUKS", luks(), cleartext("swap"), true),
+            ("other type in LUKS", luks(), cleartext("ext4"), false),
+        ];
+        for (name, partition, cleartext, expected) in cases {
+            let mut objects = vec![(PARTITION, partition)];
+            objects.extend(cleartext.map(|object| (CLEARTEXT, object)));
+            let drives = scan_with_config(objects, &config);
+            assert_eq!(block_of(&drives, "/dev/sdc2").ignored, expected, "{name}");
+        }
+    }
+
+    // A device below an ignored path showed as not mounted, which is false. A btrfs partition can have
+    // one subvolume below an ignored path, and this must not hide the root filesystem.
+    #[test]
+    fn mounted_device_is_ignored_only_if_all_its_paths_are() {
+        let config = Config {
+            fstype_ignore: Vec::new(),
+            path_ignore: vec!["/tmp".to_owned()],
+        };
+        let cases: [(&[&str], bool); 4] = [
+            (&[], false),
+            (&["/mnt/data"], false),
+            (&["/tmp/usb", "/tmp/copy"], true),
+            (&["/tmp/usb", "/mnt/data"], false),
+        ];
+        for (paths, expected) in cases {
+            let partition = || partition_object("/dev/sdc2");
+            let plain = vec![(PARTITION, with_filesystem(partition(), paths))];
+            let luks = vec![
+                (PARTITION, encrypted(partition(), CLEARTEXT)),
+                (
+                    CLEARTEXT,
+                    with_filesystem(cleartext_object(PARTITION), paths),
+                ),
+            ];
+            for objects in [plain, luks] {
+                let drives = scan_with_config(objects, &config);
+                let block = block_of(&drives, "/dev/sdc2");
+                assert_eq!(block.ignored, expected, "{paths:?} {:?}", block.encryption);
+            }
         }
     }
 

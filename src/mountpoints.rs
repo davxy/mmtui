@@ -27,16 +27,11 @@ impl MountPoint {
                     mounted: false,
                 })
             })
-            .filter(|p| !config.fstype_ignore.contains(&p.fs))
+            .filter(|p| !config.ignores_fstype(&p.fs))
             .filter(|p| {
-                if let Some(p) = &p.path {
-                    !config
-                        .path_ignore
-                        .iter()
-                        .any(|ignore| p.starts_with(ignore))
-                } else {
-                    false
-                }
+                p.path
+                    .as_ref()
+                    .is_some_and(|path| !config.ignores_path(path))
             })
             .collect()
     }

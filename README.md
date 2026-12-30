@@ -58,10 +58,12 @@ path_ignore =  [
 All options are optional. An option that is not in the configuration file keeps its built-in default. Use an empty list to ignore nothing.
 
 * `fstype_ignore`
-    List of filesystem types to ignore. Any mount whose filesystem type matches an entry in this list will be excluded.
+    List of filesystem types to ignore. Any mount or device whose filesystem type matches an entry in this list will be excluded, also when the device is not mounted.
 
 * `path_ignore`
-    List of absolute paths to ignore. Any mount point or path matching an entry in this list will be excluded.
+    List of absolute paths to ignore. Any mount point or path matching an entry in this list will be excluded. A device with more than one mount point is excluded only if all of them match.
+
+An unmount of a full disk also unmounts its excluded partitions.
 
 
 # Integrations

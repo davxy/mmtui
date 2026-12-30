@@ -36,6 +36,16 @@ impl Config {
         Self::load().unwrap_or_default()
     }
 
+    pub fn ignores_fstype(&self, fstype: &str) -> bool {
+        self.fstype_ignore.iter().any(|ignore| ignore == fstype)
+    }
+
+    pub fn ignores_path(&self, path: &str) -> bool {
+        self.path_ignore
+            .iter()
+            .any(|ignore| path.starts_with(ignore))
+    }
+
     fn load() -> Option<Self> {
         let basedirs = BaseDirectories::with_prefix("mmtui");
         let path = basedirs.find_config_file("mmtui.toml")?;
