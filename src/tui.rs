@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Alignment, Constraint, Flex, Layout},
     style::{Color, Stylize},
-    text::{Line, Span},
+    text::Line,
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Row, Table, TableState, Widget, Wrap},
     Frame,
 };
@@ -24,6 +24,7 @@ pub struct Tui {
     pub last_status: String,
     scan_error: Option<String>,
     passphrase_prompt: Option<PassphrasePrompt>,
+    help_open: bool,
     operation: Option<JoinHandle<Result<(), String>>>,
 }
 
@@ -54,12 +55,13 @@ impl Mount {
 const HELP: [(&str, &str); 7] = [
     ("j/↓", "down"),
     ("k/↑", "up"),
-    ("l/→", "cd"),
+    ("l/o/→/Enter", "cd"),
     ("m", "mount"),
     ("u", "unmount"),
     ("e", "eject"),
-    ("q", "quit"),
+    ("q/Esc", "quit"),
 ];
+const HELP_WIDTH: u16 = 24;
 const PROMPT_HELP: &str = "Enter - Unlock⋮Esc - Cancel";
 const MAX_MOUNT_TEXT_LENGTH: usize = 30;
 const PERCENT_WIDTH: u16 = 4;
@@ -198,6 +200,10 @@ impl Tui {
     }
 
     pub fn input(&mut self, key: KeyEvent) -> InputResult {
+        if self.help_open {
+            self.help_open = false;
+            return InputResult::None;
+        }
         if self.operation.is_none() {
             self.last_status.clear();
         }
@@ -272,6 +278,10 @@ impl Tui {
                 }
                 None => InputResult::Quit,
             },
+            KeyCode::Char('?') => {
+                self.help_open = true;
+                InputResult::None
+            }
             KeyCode::Esc | KeyCode::Char('q') => InputResult::Quit,
             _ => InputResult::None,
         }
@@ -303,11 +313,12 @@ impl Tui {
     pub fn draw(&mut self, frame: &mut Frame) {
         let layout = Layout::default()
             .direction(ratatui::layout::Direction::Vertical)
-            .constraints(vec![Constraint::Fill(1), Constraint::Length(4)])
+            .constraints(vec![Constraint::Fill(1), Constraint::Length(3)])
             .split(frame.area());
 
         let block = Block::bordered()
             .title(Line::styled("Mount", Color::White))
+            .title_bottom(Line::from(vec!["?".yellow().bold(), " help".white()]))
             .title_alignment(Alignment::Center)
             .padding(Padding::symmetric(1, 1))
             .border_type(BorderType::Rounded)
@@ -382,7 +393,7 @@ impl Tui {
             Some(error) => format!("Error: {error}"),
             None => self.last_status.clone(),
         };
-        let mut info = vec![Line::from(status), help_line()];
+        let mut info = vec![Line::from(status)];
         if let Some(selected) = &self.selected {
             info.extend(self.details(selected));
         }
@@ -391,6 +402,9 @@ impl Tui {
 
         if let Some(prompt) = &self.passphrase_prompt {
             draw_passphrase_prompt(frame, prompt);
+        }
+        if self.help_open {
+            draw_help(frame);
         }
     }
 }
@@ -430,37 +444,53 @@ async fn error_text(
     }
 }
 
-fn help_line() -> Line<'static> {
-    let mut spans = Vec::new();
-    for (index, (keys, action)) in HELP.into_iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::raw("  "));
-        }
-        spans.push(keys.yellow().bold());
-        spans.push(Span::raw(format!(" {action}")));
-    }
-    Line::from(spans)
+fn draw_help(frame: &mut Frame) {
+    let lines: Vec<Line> = HELP
+        .into_iter()
+        .map(|(keys, action)| {
+            Line::from(vec![format!(" {keys:<12}").yellow().bold(), action.into()])
+        })
+        .collect();
+    draw_overlay(
+        frame,
+        Constraint::Length(HELP_WIDTH),
+        "Keys".to_owned(),
+        "Any key - Close",
+        lines,
+    );
 }
 
 fn draw_passphrase_prompt(frame: &mut Frame, prompt: &PassphrasePrompt) {
-    let [area] = Layout::vertical([Constraint::Length(3)])
+    let hidden_passphrase = "*".repeat(prompt.passphrase.chars().count());
+    draw_overlay(
+        frame,
+        Constraint::Percentage(60),
+        format!("Passphrase for {}", prompt.block.dev),
+        PROMPT_HELP,
+        vec![Line::from(hidden_passphrase)],
+    );
+}
+
+fn draw_overlay(
+    frame: &mut Frame,
+    width: Constraint,
+    title: String,
+    bottom_title: &str,
+    lines: Vec<Line>,
+) {
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let [area] = Layout::vertical([Constraint::Length(height)])
         .flex(Flex::Center)
         .areas(frame.area());
-    let [area] = Layout::horizontal([Constraint::Percentage(60)])
-        .flex(Flex::Center)
-        .areas(area);
+    let [area] = Layout::horizontal([width]).flex(Flex::Center).areas(area);
     let block = Block::bordered()
-        .title(Line::styled(
-            format!("Passphrase for {}", prompt.block.dev),
-            Color::White,
-        ))
-        .title_bottom(PROMPT_HELP)
+        .title(Line::styled(title, Color::White))
+        .title_bottom(bottom_title)
         .title_alignment(Alignment::Center)
         .border_type(BorderType::Rounded)
         .border_style(Color::Yellow);
-    let hidden_passphrase = "*".repeat(prompt.passphrase.chars().count());
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(hidden_passphrase).block(block), area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn short_mount_path(block: &drives::Block) -> String {
@@ -536,13 +566,13 @@ mod tests {
     fn prompt_takes_command_keys_as_passphrase_text() {
         let mut tui = tui_with_locked_luks_row();
         press(&mut tui, KeyCode::Char('m'));
-        for character in "qmuejkl".chars() {
+        for character in "?qmuejkl".chars() {
             let result = press(&mut tui, KeyCode::Char(character));
             assert!(matches!(result, InputResult::None));
         }
         press(&mut tui, KeyCode::Backspace);
         let prompt = tui.passphrase_prompt.expect("prompt closed");
-        assert_eq!(prompt.passphrase, "qmuejk");
+        assert_eq!(prompt.passphrase, "?qmuejk");
     }
 
     // Esc must cancel: no unlock request (it sets a status), and the normal
@@ -710,11 +740,11 @@ mod tests {
 
     fn details(tui: &mut Tui) -> Vec<String> {
         let screen = draw(tui);
-        let (_, after_help) = screen.split_once("q quit").unwrap();
-        after_help
+        let (_, after_table) = screen.split_once("? help").unwrap();
+        after_table
             .trim_end()
             .lines()
-            .skip(1)
+            .skip(2)
             .map(|line| line.trim_end().to_owned())
             .collect()
     }
@@ -910,12 +940,12 @@ mod tests {
     // The details need only two lines. In a small terminal each line more is one device less in the table.
     #[test]
     fn table_uses_all_lines_that_details_do_not_need() {
-        let devices: Vec<String> = (1..=12).map(|number| format!("/dev/sda{number}")).collect();
+        let devices: Vec<String> = (1..=13).map(|number| format!("/dev/sda{number}")).collect();
         let rows = devices.iter().map(|dev| udisks_block(dev, None)).collect();
         let mut tui = Tui::default();
         show(&mut tui, rows);
         let screen = draw(&mut tui);
-        assert!(screen.contains("/dev/sda12"), "{screen}");
+        assert!(screen.contains("/dev/sda13"), "{screen}");
     }
 
     // udisks can stop or fail. The user must see why the list is empty or old.
@@ -945,34 +975,89 @@ mod tests {
         assert_eq!(tui.last_status, "");
     }
 
-    // The help must be easy to read: it has its own line, not after the status,
-    // and the keys have a different style from the actions.
+    // The user knows the keys after some days, and then a permanent list only uses space.
+    // The border must still tell a new user which key shows the list.
     #[test]
-    fn help_has_own_line_and_marked_keys() {
-        let mut tui = Tui {
-            last_status: "Error: The operation failed".to_owned(),
-            ..Tui::default()
-        };
+    fn border_shows_only_the_key_for_help() {
+        let screen = draw(&mut Tui::default());
+        let border = screen.lines().find(|line| line.starts_with('╰')).unwrap();
+        assert!(border.contains("? help"), "{screen}");
+        assert!(!screen.contains("unmount"), "{screen}");
+    }
+
+    // The help is the only place that shows the keys. A key that is not there, or that the border cuts,
+    // is a key that the user cannot find.
+    #[test]
+    fn help_shows_all_keys_with_one_action_in_each_line() {
+        let mut tui = Tui::default();
+        press(&mut tui, KeyCode::Char('?'));
+        let screen = draw(&mut tui);
+        let lines: Vec<String> = screen
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        for help in [
+            "│ j/↓ down │",
+            "│ k/↑ up │",
+            "│ l/o/→/Enter cd │",
+            "│ m mount │",
+            "│ u unmount │",
+            "│ e eject │",
+            "│ q/Esc quit │",
+        ] {
+            assert!(lines.iter().any(|line| line.contains(help)), "{screen}");
+        }
+    }
+
+    // The help must be easy to read: the keys have a different style from the actions.
+    #[test]
+    fn help_has_marked_keys() {
+        let mut tui = Tui::default();
+        press(&mut tui, KeyCode::Char('?'));
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
         terminal.draw(|frame| tui.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        let help_row = (0..buffer.area.height)
-            .find(|&row| {
-                let line: String = (0..8)
-                    .map(|column| buffer[(column, row)].symbol())
-                    .collect();
-                line == "j/↓ down"
-            })
-            .expect("no line starts with the help");
-        let key = &buffer[(0, help_row)];
-        let action = &buffer[(4, help_row)];
+        let key = table_cell(buffer, "j/↓");
+        let action = table_cell(buffer, "down");
         assert_eq!(key.fg, Color::Yellow);
         assert!(key.modifier.contains(Modifier::BOLD));
         assert_ne!(action.fg, Color::Yellow);
         assert!(!action.modifier.contains(Modifier::BOLD));
     }
 
-    // The help line shows → for CD.
+    // The help can hide the selected row. A key that also acts on this row can unmount a device
+    // that the user does not see. The result of an operation can arrive while the help is open,
+    // and the user must be able to read it after the help closes.
+    #[test]
+    fn any_key_closes_help_and_does_nothing_else() {
+        for code in [
+            KeyCode::Char('?'),
+            KeyCode::Char('m'),
+            KeyCode::Char('u'),
+            KeyCode::Char('e'),
+            KeyCode::Char('l'),
+            KeyCode::Char('q'),
+            KeyCode::Char('x'),
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Esc,
+        ] {
+            let mut tui = tui_with_locked_luks_row();
+            press(&mut tui, KeyCode::Char('?'));
+            assert!(tui.help_open);
+            tui.last_status = "Error: The operation failed".to_owned();
+
+            let result = press(&mut tui, code);
+            assert!(!tui.help_open, "{code}");
+            assert!(matches!(result, InputResult::None), "{code}");
+            assert_eq!(tui.last_status, "Error: The operation failed", "{code}");
+            assert!(tui.passphrase_prompt.is_none(), "{code}");
+            assert!(tui.operation.is_none(), "{code}");
+            assert_eq!(selected(&tui).dev, "/dev/sdc2", "{code}");
+        }
+    }
+
+    // The help shows → for CD.
     #[test]
     fn right_key_changes_directory() {
         let mut tui = Tui::default();
